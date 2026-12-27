@@ -30,9 +30,8 @@ RUN apt update && \
     mkdir -p /var/dcc && \
     chown -R debian-spamd:debian-spamd /var/lib/spamassassin && \
     chown -R debian-spamd:debian-spamd /var/dcc && \
-    su -s /bin/sh debian-spamd -c "printf 'From: init@dcc-servers.net\nSubject: DCC database init\n\ninit\n' | /usr/local/bin/dccproc -C -x 0 -h /var/dcc -R -w whiteclnt" 2>/dev/null || true && \
     rm -f /etc/default/spamd
 
 EXPOSE 783
 
-CMD ["/etc/init.d/spamassassin", "start"]
+CMD ["/bin/sh", "-c", "test -f /var/dcc/map || printf 'From: init@dcc-servers.net\\nSubject: DCC init\\n\\ninit\\n' | /usr/local/bin/dccproc -C -x 0 -h /var/dcc -R -w whiteclnt 2>/dev/null; exec /etc/init.d/spamassassin start"]
