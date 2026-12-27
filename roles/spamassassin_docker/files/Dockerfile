@@ -16,14 +16,14 @@ RUN apt update && \
       -o Dpkg::Options::="--force-confold" \
       sa-compile spamassassin spamc spamd && \
     apt install --no-install-recommends -y build-essential wget libwrap0-dev && \
-    wget -q https://x.dcc-servers.net/dcc/dcc.tar.gz -O /tmp/dcc.tar.gz && \
-    tar xzf /tmp/dcc.tar.gz -C /tmp && \
+    wget -q https://www.dcc-servers.net/dcc/source/dcc.tar.Z -O /tmp/dcc.tar.Z && \
+    tar xZf /tmp/dcc.tar.Z -C /tmp && \
     cd /tmp/dcc-* && \
     ./configure --prefix=/usr --sysconfdir=/etc && \
     make -j"$(nproc)" && \
     make install && \
     cd / && \
-    rm -rf /tmp/dcc-* /tmp/dcc.tar.gz && \
+    rm -rf /tmp/dcc-* /tmp/dcc.tar.Z && \
     apt purge -y build-essential wget libwrap0-dev && \
     apt autoremove -y && \
     mkdir -p /var/lib/spamassassin/.spamassassin && \
