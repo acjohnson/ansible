@@ -34,4 +34,4 @@ RUN apt update && \
 
 EXPOSE 783
 
-CMD ["/bin/sh", "-c", "test -f /var/dcc/map || printf 'From: init@dcc-servers.net\\nSubject: DCC init\\n\\ninit\\n' | /usr/local/bin/dccproc -C -x 0 -h /var/dcc -R -w whiteclnt 2>/dev/null; exec /etc/init.d/spamassassin start"]
+CMD ["/bin/sh", "-c", "su -s /bin/sh debian-spamd -c '/usr/local/bin/dccifd' ; sleep 1 ; exec /etc/init.d/spamassassin start"]
