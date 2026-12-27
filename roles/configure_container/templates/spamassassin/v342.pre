@@ -31,3 +31,6 @@ loadplugin Mail::SpamAssassin::Plugin::FromNameSpoof
 # OpenPhish or PhishTank feeds.
 loadplugin Mail::SpamAssassin::Plugin::Phishing
 
+# DCC - Distributed Checksum Clearinghouse
+loadplugin Mail::SpamAssassin::Plugin::DCC
+
