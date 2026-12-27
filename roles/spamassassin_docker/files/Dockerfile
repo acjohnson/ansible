@@ -1,4 +1,4 @@
-# Spamassassin 4.0.2 docker image based on debian-forky
+# Spamassassin 4.0.3 docker image based on debian-forky
 
 FROM debian:forky
 
