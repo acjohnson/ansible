@@ -30,8 +30,9 @@ RUN apt update && \
     mkdir -p /var/dcc && \
     chown -R debian-spamd:debian-spamd /var/lib/spamassassin && \
     chown -R debian-spamd:debian-spamd /var/dcc && \
+    usermod -U debian-spamd && \
     rm -f /etc/default/spamd
 
 EXPOSE 783
 
-CMD ["/bin/sh", "-c", "su -s /bin/sh debian-spamd -c '/usr/local/bin/dccifd' ; sleep 1 ; exec /etc/init.d/spamassassin start"]
+CMD ["/bin/sh", "-c", "runuser -u debian-spamd -- /var/dcc/libexec/dccifd ; sleep 1 ; exec /etc/init.d/spamassassin start"]
