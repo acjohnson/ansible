@@ -19,3 +19,4 @@ spamassassin_containers:
       - 127.0.0.1:783:783/tcp
     container_volumes:
       - /docker/spamassassin:/etc/spamassassin
+      - /docker/spamassassin-bayes:/var/lib/spamassassin

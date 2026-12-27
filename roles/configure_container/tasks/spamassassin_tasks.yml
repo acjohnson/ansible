@@ -25,7 +25,6 @@
       - { src: "{{ container_name }}/init.pre", dest: "/docker/{{ container_name }}/init.pre" }
       - { src: "{{ container_name }}/iXhash2.cf.j2", dest: "/docker/{{ container_name }}/iXhash2.cf" }
       - { src: "{{ container_name }}/iXhash2.pm", dest: "/docker/{{ container_name }}/iXhash2.pm" }
-      - { src: "{{ container_name }}/razor-agent.conf.j2", dest: "/docker/{{ container_name }}/razor-agent.conf" }
       - { src: "{{ container_name }}/sa-compile.pre", dest: "/docker/{{ container_name }}/sa-compile.pre" }
       - { src: "{{ container_name }}/v310.pre", dest: "/docker/{{ container_name }}/v310.pre" }
       - { src: "{{ container_name }}/v312.pre", dest: "/docker/{{ container_name }}/v312.pre" }

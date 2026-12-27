@@ -15,13 +15,6 @@
 dns_query_restriction deny ix.dnsbl.manitu.net
 dns_query_restriction deny ctyme.ixhash.net
 
-razor_config /etc/mail/spamassassin/razor-agent.conf
-
-ifplugin Mail::SpamAssassin::Plugin::Pyzor
-pyzor_path /usr/bin/pyzor
-## One of these options causes pyzor Traceback messages somehow...
-#pyzor_options --debug --log-file /var/log/pyzor.log --homedir /etc/mail/spamassassin/.pyzor
-endif
 
 # datavibe.net spamassassin local config as of 2015-07-17
 
@@ -66,8 +59,8 @@ whitelist_from info@patternsofevidence.com
 whitelist_from announce@christiancinema.com
 whitelist_from noreply@oldchicago.com
 
-# hetzner
-dns_server 213.133.98.98
+dns_server 1.1.1.1
+dns_server 8.8.8.8
 
 header    RCVD_IN_SC_SPAM   eval:check_rbl('spamcannibal', 'bl.spamcannibal.org.')
 describe  RCVD_IN_SC_SPAM   SpamCannibal: sender is a spam source
