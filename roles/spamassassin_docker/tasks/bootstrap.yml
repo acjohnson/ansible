@@ -17,6 +17,17 @@
       create_home: no
       shell: /usr/sbin/nologin
 
+  - name: Create data directories for volume mounts
+    file:
+      path: "{{ item }}"
+      state: directory
+      owner: debian-spamd
+      group: debian-spamd
+      mode: "0755"
+    with_items:
+      - /docker/spamassassin-bayes
+      - /docker/spamassassin-dcc
+
 
   - name: Setup learn_spam and report_spam
     copy:
