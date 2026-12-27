@@ -20,4 +20,4 @@ spamassassin_containers:
     container_volumes:
       - /docker/spamassassin:/etc/spamassassin
       - /docker/spamassassin-bayes:/var/lib/spamassassin
-      - /docker/spamassassin-dcc:/var/lib/dcc
+      - /docker/spamassassin-dcc:/var/dcc

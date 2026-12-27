@@ -16,9 +16,9 @@ RUN apt update && \
       -o Dpkg::Options::="--force-confold" \
       sa-compile spamassassin spamc spamd && \
     mkdir -p /var/lib/spamassassin/.spamassassin && \
-    mkdir -p /var/lib/dcc && \
+    mkdir -p /var/dcc && \
     chown -R debian-spamd:debian-spamd /var/lib/spamassassin && \
-    chown -R debian-spamd:debian-spamd /var/lib/dcc && \
+    chown -R debian-spamd:debian-spamd /var/dcc && \
     rm -f /etc/default/spamd
 
 EXPOSE 783
