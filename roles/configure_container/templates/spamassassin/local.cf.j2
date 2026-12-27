@@ -45,9 +45,8 @@ bayes_ignore_header X-Spam-Status
 # DCC - Distributed Checksum Clearinghouse (anonymous, no account needed)
 loadplugin Mail::SpamAssassin::Plugin::DCC
 use_dcc 1
-dcc_path /usr/bin/dccproc
+dcc_path /usr/local/bin/dccproc
 dcc_home /var/dcc
-dcc_user debian-spamd
 dcc_timeout 10
 
 # whitelisting

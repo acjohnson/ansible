@@ -26,6 +26,7 @@
       mode: "0755"
     with_items:
       - /docker/spamassassin-bayes
+      - /docker/spamassassin-bayes/.spamassassin
       - /docker/spamassassin-dcc
 
 
