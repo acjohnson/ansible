@@ -141,106 +141,6 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
-  # Backend resolver regression (extracted functions, mocked readers
-  # and docker, no server): the resolver must consult all three config
-  # readers with explicit status checks, and check_bayes_mount must
-  # run DBM file assertions ONLY for default/explicit DBM. Every
-  # non-DBM or undeterminable scenario proves DBM assertions skipped.
-  sed -n '/^sa_exec()/,/^check_dcc()/{/^check_dcc()/!p}' \
-    "$repo_root/tests/spam_pipeline_test.sh" >"$work/backend_funcs.sh"
-  cat >"$work/backend_harness.sh" <<'EOF'
-#!/bin/bash
-set -u
-pass() { printf 'PASS: %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*"; }
-info() { printf 'INFO: %s\n' "$*"; }
-source "$1"
-# Mock docker: inspect (mounts) + exec id/stat/test used by the caller.
-docker() {
-  if [[ "${1:-}" == "inspect" ]]; then
-    printf '{"Source":"%s","Destination":"/var/lib/spamassassin"}\n' "$BAYES_HOST_DIR"
-    return 0
-  fi
-  case "$*" in
-    *"id -u"*) echo 996 ;;
-    *"id -g"*) echo 996 ;;
-    *"stat -c"*) echo "996:996:700" ;;
-  esac
-  return 0
-}
-# Mock the three config readers (scenario-driven output + status). A
-# nonzero reader status is exactly how a container read failure --
-# including an existing-but-unreadable user_prefs -- surfaces.
-bayes_configured_modules() { printf '%s' "$MOCK_MODULES"; return "$MOCK_MODULES_RC"; }
-bayes_has_sql_dsn() { printf '%s' "$MOCK_SQL"; return "$MOCK_SQL_RC"; }
-bayes_has_redis_config() { printf '%s' "$MOCK_REDIS"; return "$MOCK_REDIS_RC"; }
-SPAM_CONTAINER="spamassassin"
-R="$(mktemp -d)"
-BAYES_HOST_DIR="$R/bayes-host"
-mkdir -p "$BAYES_HOST_DIR/.spamassassin"
-printf 'toks\n' >"$BAYES_HOST_DIR/.spamassassin/bayes_toks"
-printf 'seen\n' >"$BAYES_HOST_DIR/.spamassassin/bayes_seen"
-run_scenario() {
-  local name="$1" out="" b="" brc=0 dbm="skipped" kind="other"
-  b="$(bayes_backend_module 2>/dev/null)" || brc=$?
-  out="$(check_bayes_mount 2>&1)"
-  case "$out" in
-    *"production Bayes database file bayes_toks"*) dbm="ran" ;;
-  esac
-  case "$out" in
-    *"backend (__undeterminable__)"*) kind="undeterminable" ;;
-    *"backend (__conflicting__)"*) kind="conflicting" ;;
-    *"is not DBM-file based"*) kind="non_dbm_skip" ;;
-    *"configured Bayes backend:"*) kind="dbm" ;;
-  esac
-  printf 'RESULT %s resolver=[%s] rc=%s dbm_assertions=%s kind=%s\n' \
-    "$name" "$b" "$brc" "$dbm" "$kind"
-}
-DBM="Mail::SpamAssassin::BayesStore::DBM"
-SQLM="Mail::SpamAssassin::BayesStore::SQL"
-REDISM="Mail::SpamAssassin::BayesStore::Redis"
-MOCK_MODULES="" MOCK_MODULES_RC=0 MOCK_SQL="" MOCK_SQL_RC=0 MOCK_REDIS="" MOCK_REDIS_RC=0
-run_scenario default-dbm
-MOCK_MODULES="$DBM"
-run_scenario explicit-dbm
-MOCK_MODULES="" MOCK_SQL="SET"
-run_scenario sql-no-module
-MOCK_SQL="" MOCK_REDIS="SET"
-run_scenario redis-no-module
-MOCK_MODULES="$SQLM" MOCK_REDIS=""
-run_scenario explicit-sql
-MOCK_MODULES="$REDISM"
-run_scenario explicit-redis
-MOCK_MODULES="$DBM
-$SQLM"
-run_scenario conflicting-modules
-MOCK_MODULES="$DBM" MOCK_MODULES_RC=1 MOCK_SQL="" MOCK_REDIS=""
-run_scenario readfail-modules
-MOCK_MODULES_RC=0 MOCK_SQL_RC=1
-run_scenario readfail-sql
-MOCK_SQL_RC=0 MOCK_REDIS_RC=1
-run_scenario readfail-redis
-# Unreadable user_prefs: every reader fails to fully read config.
-MOCK_MODULES_RC=1 MOCK_SQL_RC=1 MOCK_REDIS_RC=1
-run_scenario unreadable-userprefs
-MOCK_MODULES_RC=0 MOCK_SQL_RC=0 MOCK_REDIS_RC=0 MOCK_MODULES="$DBM" MOCK_SQL="SET" MOCK_REDIS=""
-run_scenario dbm-module-with-sql-dsn
-rm -rf "$R"
-EOF
-  backend_out="$(bash "$work/backend_harness.sh" "$work/backend_funcs.sh" 2>&1)"
-  grep -q 'RESULT default-dbm resolver=\[\] rc=0 dbm_assertions=ran kind=dbm' <<<"$backend_out"
-  grep -q 'RESULT explicit-dbm .*dbm_assertions=ran kind=dbm' <<<"$backend_out"
-  grep -q 'RESULT sql-no-module resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT redis-no-module resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT explicit-sql .*dbm_assertions=skipped kind=non_dbm_skip' <<<"$backend_out"
-  grep -q 'RESULT explicit-redis .*dbm_assertions=skipped kind=non_dbm_skip' <<<"$backend_out"
-  grep -q 'RESULT conflicting-modules resolver=\[__conflicting__\] rc=0 dbm_assertions=skipped kind=conflicting' <<<"$backend_out"
-  grep -q 'RESULT readfail-modules resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT readfail-sql resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT readfail-redis resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT unreadable-userprefs resolver=\[__undeterminable__\] rc=0 dbm_assertions=skipped kind=undeterminable' <<<"$backend_out"
-  grep -q 'RESULT dbm-module-with-sql-dsn resolver=\[__conflicting__\] rc=0 dbm_assertions=skipped kind=conflicting' <<<"$backend_out"
-
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
   python3 - "$repo_root" <<'PY'
@@ -323,9 +223,10 @@ assert 'SPAM_TEST_' + 'E2E' not in script, 'E2E delivery write opt-in present'
 assert 'check_bayes_' + 'isolated' not in script, 'isolated Bayes write check present'
 assert 'check_e2e_' + 'delivery' not in script, 'E2E delivery check present'
 assert '--dump' + 'all' not in script, 'unsupported legacy dump flag present'
-assert 'tolower($1)' in script, 'case-insensitive directive matching missing'
-assert 'bayes_backend_module' in script, 'read-only Bayes backend detection missing'
-assert 'backend_rc' in script, 'explicit resolver status capture missing'
+assert 'bayes_backend_' + 'module' not in script, 'generalized backend resolver present'
+assert 'bayes_has_' + 'sql_dsn' not in script, 'SQL backend reader present'
+assert 'bayes_has_' + 'redis_config' not in script, 'Redis backend reader present'
+assert 'bayes_toks' in script, 'expected DBM file assertions missing'
 assert 'os.' + 'unlink' not in script, 'automatic unlink present'
 assert 'os.' + 'rename' not in script, 'automatic rename present'
 for forbidden in ('systemctl' + ' stop', 'systemctl' + ' restart',
@@ -352,102 +253,6 @@ info() { printf 'INFO: %s\n' "$*"; }
 sa_exec() {
   docker exec --user debian-spamd --env HOME=/var/lib/spamassassin \
     "$SPAM_CONTAINER" "$@"
-}
-
-# Collect every bayes_store_module value from the container's effective
-# SpamAssassin configuration (all /etc/spamassassin/*.cf and *.pre -- the
-# files spamd/sa-learn actually load -- plus the debian-spamd user_prefs,
-# which is loaded last and can override). One value per line, unsorted,
-# duplicates preserved so callers can detect conflicts.
-#
-# SpamAssassin configuration keys are case-insensitive, so directives are
-# matched on tolower($1) (mawk-compatible) rather than a lowercase-only
-# pattern. Exit status is meaningful and must not be masked by pipelines:
-#   0 = configuration fully read (zero lines = no override, i.e. the
-#       SpamAssassin default DBM backend; an absent user_prefs is fine)
-#   nonzero = configuration could not be fully read (docker exec failure,
-#       unreadable/non-regular config file, or an existing user_prefs
-#       that is unreadable or non-regular) -> caller must fail closed.
-# awk is used instead of grep|sed|head so a read error on any file is
-# fatal to the command rather than hidden by downstream pipeline stages.
-bayes_configured_modules() {
-  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1)==\"bayes_store_module\") print \$2 }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1)==\"bayes_store_module\") print \$2 }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
-}
-
-# Print SET when a bayes_sql_dsn directive is present in the container
-# configuration (key matched case-insensitively), nothing when
-# successfully read and absent. Nonzero exit = configuration could not
-# be fully read (undeterminable); an existing unreadable user_prefs
-# counts as could-not-be-read, while an absent one is fine.
-bayes_has_sql_dsn() {
-  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1)==\"bayes_sql_dsn\") {print \"SET\"; exit} }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1)==\"bayes_sql_dsn\") {print \"SET\"; exit} }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
-}
-
-# Print SET when Redis Bayes settings are present in the container
-# configuration (key matched case-insensitively), nothing when
-# successfully read and absent. Nonzero exit = configuration could not
-# be fully read (undeterminable).
-bayes_has_redis_config() {
-  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1) ~ /^bayes_redis/) {print \"SET\"; exit} }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1) ~ /^bayes_redis/) {print \"SET\"; exit} }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
-}
-
-# Effective backend for read-only production checks. Prints:
-#   <module>            single distinct configured value (DBM, SQL,
-#                       Redis, BDB, or other -- caller branches on it)
-#   (empty)             successfully read, no module override and no
-#                       SQL/Redis directives (default DBM)
-#   __conflicting__     multiple distinct module values, or a DBM
-#                       module contradicted by SQL/Redis directives
-#   __undeterminable__  any configuration read failed, or SQL/Redis
-#                       directives present with no explicit module
-#                       (effective backend cannot be proven DBM)
-# All three readers must succeed; each status is checked explicitly.
-# The container is authoritative: no host-side fallback is consulted.
-# Handled failures always emit a sentinel and return 0, so a caller
-# can never mistake a read failure for the empty default-DBM value;
-# callers should still capture the exit status explicitly (see
-# check_bayes_mount) rather than masking it with "|| true".
-bayes_backend_module() {
-  local modules_out="" sql_out="" redis_out="" distinct_count="" module=""
-  if ! modules_out="$(bayes_configured_modules 2>/dev/null)"; then
-    printf '__undeterminable__'
-    return 0
-  fi
-  if ! sql_out="$(bayes_has_sql_dsn 2>/dev/null)"; then
-    printf '__undeterminable__'
-    return 0
-  fi
-  if ! redis_out="$(bayes_has_redis_config 2>/dev/null)"; then
-    printf '__undeterminable__'
-    return 0
-  fi
-  distinct_count="$(printf '%s\n' "$modules_out" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
-  if [[ "$distinct_count" -gt 1 ]]; then
-    printf '__conflicting__'
-    return 0
-  fi
-  if [[ "$distinct_count" -eq 1 ]]; then
-    module="$(printf '%s\n' "$modules_out" | grep -v '^$' | head -1 || true)"
-    case "$module" in
-      *DBM*)
-        if [[ "$sql_out" == SET* || "$redis_out" == SET* ]]; then
-          printf '__conflicting__'
-        else
-          printf '%s' "$module"
-        fi ;;
-      *)
-        printf '%s' "$module" ;;
-    esac
-    return 0
-  fi
-  # No explicit module: SQL/Redis directives alone mean the effective
-  # backend cannot be proven to be the default DBM -- fail closed.
-  if [[ "$sql_out" == SET* || "$redis_out" == SET* ]]; then
-    printf '__undeterminable__'
-  else
-    printf ''
-  fi
-  return 0
 }
 
 check_postfix() {
@@ -619,52 +424,27 @@ check_bayes_mount() {
     fail "cannot determine container debian-spamd uid/gid; refusing to assume a fallback UID as proof of ownership"
   fi
 
-  # Database verification follows the effective configured backend
-  # (container-authoritative; undeterminable/conflicting fails closed
-  # instead of assuming DBM files).
-  local backend="" backend_rc=0
-  backend="$(bayes_backend_module 2>/dev/null)" || backend_rc=$?
-  if [[ "$backend_rc" -ne 0 ]]; then
-    fail "cannot determine the effective Bayes backend (resolver exit $backend_rc); refusing to assume DBM file assertions"
-    backend="__undeterminable__"
+  # Database verification is DBM-only: this role does not configure
+  # SQL, Redis, or another non-DBM Bayes backend -- it uses the
+  # default DBM bayes_path setup (bayes_toks/bayes_seen under the
+  # persistent state volume, pinned in local.cf and checked in
+  # check_container_posture). Assert exactly those expected files.
+  local db
+  for db in bayes_toks bayes_seen; do
+    if [[ -s "$host_state/$db" ]]; then
+      pass "production Bayes DBM database file $db exists and is nonempty"
+    else
+      fail "production Bayes DBM database file $db missing or empty under $host_state"
+    fi
+  done
+  if command -v docker >/dev/null 2>&1; then
+    if sa_exec test -s "$state_dir_in_container/.spamassassin/bayes_toks" \
+      && sa_exec test -s "$state_dir_in_container/.spamassassin/bayes_seen"; then
+      pass "Bayes DBM database files are visible and nonempty inside the container"
+    else
+      fail "Bayes DBM database files not visible/nonempty inside the container"
+    fi
   fi
-  case "$backend" in
-    __conflicting__*|__undeterminable__*)
-      fail "cannot determine the effective Bayes backend ($backend); refusing to assume DBM file assertions"
-      ;;
-    *BDB*)
-      local bdb_file
-      for bdb_file in vars.db tokens.db atime.db seen.db; do
-        if [[ -s "$host_state/$bdb_file" ]]; then
-          pass "production BDB Bayes file $bdb_file exists and is nonempty"
-        else
-          fail "production BDB Bayes file $bdb_file missing or empty under $host_state"
-        fi
-      done
-      ;;
-    ""|*DBM*)
-      info "configured Bayes backend: ${backend:-Mail::SpamAssassin::BayesStore::DBM (default)}"
-      local db
-      for db in bayes_toks bayes_seen; do
-        if [[ -s "$host_state/$db" ]]; then
-          pass "production Bayes database file $db exists and is nonempty"
-        else
-          fail "production Bayes database file $db missing or empty under $host_state"
-        fi
-      done
-      if command -v docker >/dev/null 2>&1; then
-        if sa_exec test -s "$state_dir_in_container/.spamassassin/bayes_toks" \
-          && sa_exec test -s "$state_dir_in_container/.spamassassin/bayes_seen"; then
-          pass "Bayes database files are visible and nonempty inside the container"
-        else
-          fail "Bayes database files not visible/nonempty inside the container"
-        fi
-      fi
-      ;;
-    *)
-      info "configured Bayes backend '$backend' is not DBM-file based; skipping bayes_toks/bayes_seen file assertions"
-      ;;
-  esac
 
   if command -v docker >/dev/null 2>&1; then
     if sa_exec test -w "$state_dir_in_container/.spamassassin"; then
