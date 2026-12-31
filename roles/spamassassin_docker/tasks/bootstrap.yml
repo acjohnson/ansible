@@ -21,8 +21,8 @@
     file:
       path: "{{ item }}"
       state: directory
-      owner: "101"
-      group: "101"
+      owner: "996"
+      group: "996"
       mode: "0755"
     with_items:
       - /docker/spamassassin-bayes
