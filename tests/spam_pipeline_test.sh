@@ -161,9 +161,10 @@ EOF
 
   # E2E cleanup substitution regression (extracted functions, no server):
   # a token file replaced by a non-token regular file after enumeration
-  # must be refused with state retained -- never deleted and reported
-  # as verified cleanup. The grep override below performs the
-  # substitution at enumeration time, inside the cleanup call.
+  # -- at enumeration time (grep override) or at deletion-helper entry,
+  # immediately before the unlink path (python3 override) -- must be
+  # refused with state retained, never deleted and reported as
+  # verified cleanup.
   sed -n '/^resolve_path()/,/^# Single cleanup entry point/{/^# Single cleanup entry point/!p}' \
     "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_funcs.sh"
   cat >"$work/subst_harness.sh" <<'EOF'
@@ -173,7 +174,10 @@ pass() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; }
 info() { printf 'INFO: %s\n' "$*"; }
 ARM_SUBST=0
+ARM_SUBST_PY=0
 SUBST_PATH=""
+# Enumeration-time substitution: after the enumeration grep returns a
+# token path, replace its content with a non-token regular file.
 grep() {
   local out="" rc=0
   out="$(/usr/bin/grep "$@" 2>/dev/null)" || rc=$?
@@ -182,6 +186,25 @@ grep() {
   fi
   printf '%s' "$out"
   return $rc
+}
+# Deletion-time substitution: when the contained-deletion helper is
+# invoked (immediately before the unlink path), replace the token
+# file's content with a non-token regular file first.
+python3() {
+  if [[ "${1:-}" == "-" ]]; then
+    local code=""
+    code="$(cat)"
+    case "$code" in
+      *e2e-remove-contained*)
+        if [[ "${ARM_SUBST_PY:-0}" == "1" ]]; then
+          printf 'substituted non-token content\n' >"$SUBST_PATH"
+          ARM_SUBST_PY=0
+        fi ;;
+    esac
+    printf '%s' "$code" | /usr/bin/python3 "$@"
+    return $?
+  fi
+  exec /usr/bin/python3 "$@"
 }
 source "$1"
 R="$(mktemp -d)"
@@ -205,6 +228,15 @@ if [[ -e "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "substituted non-t
   echo "subst: substituted file intact OK"
 fi
 [[ -n "$E2E_TEST_TOKEN" ]] && echo "subst: state retained OK"
+printf 'tok123\n' >"$MD/cur/realfile"
+ARM_SUBST=0
+ARM_SUBST_PY=1
+setup_globals
+if e2e_cleanup; then echo "subst2: cleanup rc=0 BAD"; else echo "subst2: cleanup refused OK"; fi
+if [[ -e "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "substituted non-token content" ]]; then
+  echo "subst2: substituted file intact OK"
+fi
+[[ -n "$E2E_TEST_TOKEN" ]] && echo "subst2: state retained OK"
 rm -rf "$R"
 EOF
   subst_out="$(bash "$work/subst_harness.sh" "$work/e2e_funcs.sh" 2>&1)"
@@ -214,6 +246,9 @@ EOF
   grep -q 'subst: substituted file intact OK' <<<"$subst_out"
   grep -q 'subst: state retained OK' <<<"$subst_out"
   grep -q 'refusing deletion' <<<"$subst_out"
+  grep -q 'subst2: cleanup refused OK' <<<"$subst_out"
+  grep -q 'subst2: substituted file intact OK' <<<"$subst_out"
+  grep -q 'subst2: state retained OK' <<<"$subst_out"
 
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
@@ -472,14 +507,19 @@ e2e_validate_stored_maildir() {
 # root fd must still be the validated directory, and the final
 # component must still be the very file that was enumerated -- same
 # identity and still carrying the token when read through the opened
-# fd. A file substituted or modified after enumeration (identity or
-# token mismatch) is refused, never unlinked as if it were the
-# enumerated test delivery. This is the TOCTOU-safe counterpart to
-# the canonical-path revalidation in e2e_validate_stored_maildir.
+# fd. The entry is then captured by renaming it (same parent dirfd)
+# to an unpredictable quarantine name, the captured inode is
+# re-verified (identity + token) through a fresh fd, and only that
+# verified quarantine entry is unlinked. A file substituted at any
+# point -- before, during, or after the checks -- therefore fails
+# verification on the captured inode, is renamed back under its
+# original name, and is never deleted; identity/token checks alone
+# (without the capture) would leave a check-to-unlink race.
 e2e_remove_contained() {
   python3 - "$1" "$2" "$3" "$4" <<'PY'
 # e2e-remove-contained: dirfd-based contained deletion (see caller).
 import os
+import secrets
 import stat
 import sys
 
@@ -488,6 +528,33 @@ parts = rel.split("/")
 if not parts or any(part in ("", ".", "..") for part in parts):
     print("refusing deletion: unsafe relative path", file=sys.stderr)
     sys.exit(3)
+try:
+    exp = tuple(int(x) for x in expected.split(":"))
+except ValueError:
+    print("refusing deletion: bad enumeration identity", file=sys.stderr)
+    sys.exit(6)
+
+def verified(ffd):
+    info = os.fstat(ffd)
+    if not stat.S_ISREG(info.st_mode):
+        print("refusing deletion: not a regular file", file=sys.stderr)
+        return False
+    if (info.st_dev, info.st_ino, info.st_size, int(info.st_mtime)) != exp:
+        print("refusing deletion: file changed since enumeration", file=sys.stderr)
+        return False
+    needle = token.encode()
+    overlap = b""
+    while True:
+        chunk = os.read(ffd, 65536)
+        if not chunk:
+            break
+        buf = overlap + chunk
+        if needle in buf:
+            return True
+        overlap = buf[-(len(needle) - 1):] if len(needle) > 1 else b""
+    print("refusing deletion: file no longer carries the test token", file=sys.stderr)
+    return False
+
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     if os.readlink("/proc/self/fd/%d" % fd) != root:
@@ -497,38 +564,44 @@ try:
         next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         os.close(fd)
         fd = next_fd
-    ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
     try:
-        info = os.fstat(ffd)
-        if not stat.S_ISREG(info.st_mode):
-            print("refusing deletion: not a regular file", file=sys.stderr)
-            sys.exit(4)
-        try:
-            exp = tuple(int(x) for x in expected.split(":"))
-        except ValueError:
-            print("refusing deletion: bad enumeration identity", file=sys.stderr)
+        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    except OSError as exc:
+        print("refusing deletion: cannot open enumerated file (%s)" % exc, file=sys.stderr)
+        sys.exit(6)
+    try:
+        if not verified(ffd):
             sys.exit(6)
-        if (info.st_dev, info.st_ino, info.st_size, int(info.st_mtime)) != exp:
-            print("refusing deletion: file changed since enumeration", file=sys.stderr)
-            sys.exit(6)
-        needle = token.encode()
-        overlap = b""
-        found = False
-        while True:
-            chunk = os.read(ffd, 65536)
-            if not chunk:
-                break
-            buf = overlap + chunk
-            if needle in buf:
-                found = True
-                break
-            overlap = buf[-(len(needle) - 1):] if len(needle) > 1 else b""
-        if not found:
-            print("refusing deletion: file no longer carries the test token", file=sys.stderr)
-            sys.exit(7)
     finally:
         os.close(ffd)
-    os.unlink(parts[-1], dir_fd=fd)
+    # Capture the entry by rename, then verify the captured inode
+    # before unlinking it. Whatever was renamed is either verified
+    # and deleted (the enumerated token file) or restored under its
+    # original name and refused (a substituted file) -- never deleted
+    # while unverified.
+    while True:
+        qname = ".spam-pipeline-quarantine-" + secrets.token_hex(16)
+        try:
+            os.stat(qname, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            break
+    os.rename(parts[-1], qname, src_dir_fd=fd, dst_dir_fd=fd)
+    ok = False
+    try:
+        qfd = os.open(qname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            ok = verified(qfd)
+        finally:
+            os.close(qfd)
+    except OSError:
+        ok = False
+    if not ok:
+        try:
+            os.rename(qname, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
+        except OSError:
+            print("refusing deletion: could not restore substituted file (left quarantined as %s)" % qname, file=sys.stderr)
+        sys.exit(6)
+    os.unlink(qname, dir_fd=fd)
 finally:
     os.close(fd)
 PY
