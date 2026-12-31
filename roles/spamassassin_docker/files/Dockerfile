@@ -37,4 +37,4 @@ RUN apt update && \
 
 EXPOSE 783
 
-CMD ["/bin/sh", "-c", "mkdir -p /var/run/dcc ; touch /var/dcc/map ; chown 996:996 /var/dcc/map ; rm -f /var/dcc/dccifd ; runuser -u debian-spamd -- /usr/local/libexec/dccifd ; sleep 1 ; exec /etc/init.d/spamassassin start"]
+CMD ["/bin/sh", "-c", "mkdir -p /var/run/dcc ; chown 996:996 /var/run/dcc ; touch /var/dcc/map ; chown 996:996 /var/dcc/map ; chmod 600 /var/dcc/map ; rm -f /var/dcc/dccifd ; runuser -u debian-spamd -- /usr/local/libexec/dccifd ; sleep 1 ; exec /etc/init.d/spamassassin start"]
