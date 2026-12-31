@@ -9,27 +9,12 @@
 #         SpamAssassin lint, Bayes mount/ownership/database state, and DCC
 #         map/server state are inspected without modifying them.
 #
-# Live mode never stops production services, never deletes real mail, and
-# never runs learning against real Maildirs. Two checks write data and are
-# therefore strictly opt-in:
-#
-#   SPAM_TEST_BAYES=1
-#       Learn test messages into an isolated Bayes database created under
-#       the mounted state directory (never the production database), verify
-#       it, then remove only that isolated directory.
-#   SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=<addr> SPAM_TEST_ALLOWED_RECIPIENT=<addr>
-#       Send one clean test message to a dedicated test recipient. An
-#       explicit operator allowlist is required: the recipient must exactly
-#       match SPAM_TEST_ALLOWED_RECIPIENT, or its localpart must be exactly
-#       "spamtest" with its domain exactly SPAM_TEST_ALLOWED_DOMAIN. The
-#       domain-qualified Maildir must already exist strictly inside the
-#       vmail tree; verify delivery outside the Spam folder, print the
-#       delivered pathname and identifying metadata (token, stat
-#       dev:ino:size:mtime), and leave the message in place for the
-#       operator to inspect and remove manually. This script performs
-#       no automatic deletion of E2E deliveries.
-#
-# Without those opt-ins, "make spam-test-live" is purely read-only.
+# Live mode is purely read-only: it never stops production services,
+# never deletes or delivers mail, and never runs learning -- against
+# real Maildirs or an isolated database. Live write-path checks
+# (Bayes learning, end-to-end delivery through Postfix/spamc/spamd/
+# Dovecot) are intentionally not part of this entrypoint; they remain
+# separate manual on-host validation, unproven by CI.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,13 +26,6 @@ Usage: tests/spam_pipeline_test.sh [ci|live|--help]
   ci     Mocked CI tests (default). No Docker daemon or root required.
   live   Read-only checks on the mail host, run from the Ansible checkout.
 
-Live-mode opt-ins (never enabled by default):
-  SPAM_TEST_BAYES=1                     isolated Bayes learning test
-  SPAM_TEST_E2E=1                       end-to-end delivery test (tagged message
-                                        left in place for manual removal)
-  SPAM_TEST_RECIPIENT=<addr>            dedicated test recipient (required
-                                        with SPAM_TEST_E2E=1), plus an exact allowlist:
-                                        SPAM_TEST_ALLOWED_RECIPIENT, or localpart exactly "spamtest" with SPAM_TEST_ALLOWED_DOMAIN)
 Via the Makefile:  make spam-test-ci | make spam-test-live
 EOF
 }
@@ -163,42 +141,6 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
-  # E2E manual-removal regression (extracted functions, no server):
-  # reporting a delivered token file must print its pathname and
-  # metadata and leave it intact -- this script performs no automatic
-  # deletion of E2E deliveries; the operator removes them manually.
-  sed -n '/^resolve_path()/,/^live_optin_cleanup()/{/^live_optin_cleanup()/!p}' \
-    "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_report_funcs.sh"
-  cat >"$work/report_harness.sh" <<'EOF'
-#!/bin/bash
-set -u
-pass() { printf 'PASS: %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*"; }
-info() { printf 'INFO: %s\n' "$*"; }
-source "$1"
-R="$(mktemp -d)"
-MD="$R/vmail/example.com/spamtest/Maildir"
-mkdir -p "$MD"/{new,cur,.Spam/new,.Spam/cur}
-printf 'tok123 delivered\n' >"$MD/cur/realfile"
-E2E_TEST_MAILDIR="$MD"
-E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
-E2E_TEST_TOKEN="tok123"
-if e2e_report_delivery "$MD/cur/realfile"; then echo "report: rc=0"; else echo "report: rc=1 BAD"; fi
-if [[ -f "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == *"tok123"* ]]; then echo "report: file intact OK"; fi
-printf 'other content\n' >"$MD/cur/realfile"
-if e2e_report_delivery "$MD/cur/realfile"; then echo "subst: rc=0 BAD"; else echo "subst: report refused OK"; fi
-if [[ -f "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "other content" ]]; then echo "subst: substituted file intact OK"; fi
-rm -rf "$R"
-EOF
-  report_out="$(bash "$work/report_harness.sh" "$work/e2e_report_funcs.sh" 2>&1)"
-  grep -q 'report: rc=0' <<<"$report_out"
-  grep -q 'report: file intact OK' <<<"$report_out"
-  grep -q 'pathname:' <<<"$report_out"
-  grep -q 'stat dev:ino:size:mtime_sec:' <<<"$report_out"
-  grep -q 'left in place for manual' <<<"$report_out"
-  grep -q 'subst: report refused OK' <<<"$report_out"
-  grep -q 'subst: substituted file intact OK' <<<"$report_out"
-
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
   python3 - "$repo_root" <<'PY'
@@ -271,28 +213,20 @@ assert 'make spam-test-ci' in workflow
 assert '"Makefile"' in workflow, 'workflow path filters must include the Makefile'
 assert '"tests/spam_pipeline_test.sh"' in workflow
 
-# Live-mode safety guards must stay in the entrypoint: disruptive checks are
-# opt-in only, the isolated Bayes path is token-guarded, and no code path may
-# stop/restart production services.
+# Live-mode safety guards must stay in the entrypoint: live mode is
+# read-only validation only (no Bayes-learning or E2E-delivery write
+# opt-ins), and no code path may stop/restart production services.
+# Concatenated literals avoid matching the assertions' own source text.
 script = (root / 'tests/spam_pipeline_test.sh').read_text()
-assert 'SPAM_TEST_BAYES' in script, 'isolated Bayes opt-in guard missing'
-assert 'SPAM_TEST_E2E' in script, 'end-to-end opt-in guard missing'
-assert 'SPAM_TEST_RECIPIENT' in script, 'dedicated test recipient guard missing'
-assert 'spam-pipeline-test' in script, 'isolated Bayes token guard missing'
-assert 'bayes-isolated' in script, 'isolated Bayes database path missing'
-assert '--dump magic' in script, 'supported dump-magic inspection missing'
+assert 'SPAM_TEST_' + 'BAYES' not in script, 'isolated Bayes write opt-in present'
+assert 'SPAM_TEST_' + 'E2E' not in script, 'E2E delivery write opt-in present'
+assert 'check_bayes_' + 'isolated' not in script, 'isolated Bayes write check present'
+assert 'check_e2e_' + 'delivery' not in script, 'E2E delivery check present'
 assert '--dump' + 'all' not in script, 'unsupported legacy dump flag present'
 assert 'tolower($1)' in script, 'case-insensitive directive matching missing'
-assert 'E2E_TEST_MAILDIR_REAL' in script, 'canonical validated Maildir path missing'
-assert 'SPAM_TEST_ALLOWED_RECIPIENT' in script, 'exact recipient allowlist missing'
-assert 'SPAM_TEST_ALLOWED_DOMAIN' in script, 'exact domain allowlist missing'
-assert 'could not verify removal' in script
-assert 'e2e_report_delivery' in script, 'manual-removal E2E reporting missing'
-assert 'left in place for manual' in script, 'manual-removal instruction missing'
-assert 'os.' + 'unlink' not in script, 'automatic E2E unlink present'
-assert 'os.' + 'rename' not in script, 'automatic E2E rename present'
-assert 'e2e_' + 'cleanup' not in script, 'automatic E2E cleanup present'
-assert 'e2e_' + 'remove_contained' not in script, 'automatic E2E deletion helper present'
+assert 'bayes_backend_module' in script, 'read-only Bayes backend detection missing'
+assert 'os.' + 'unlink' not in script, 'automatic unlink present'
+assert 'os.' + 'rename' not in script, 'automatic rename present'
 for forbidden in ('systemctl' + ' stop', 'systemctl' + ' restart',
                   'service spamassassin' + ' stop',
                   'service spamassassin' + ' restart'):
@@ -304,16 +238,10 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Live mode: read-only host checks by default; opt-in isolated Bayes and
-# end-to-end delivery checks. See the header for the safety rules.
+# Live mode: read-only host checks only. See the header for the safety rules.
 # ---------------------------------------------------------------------------
 live_failures=0
 live_passes=0
-ISOLATED_TEST_DIR=""
-# Set to 1 only when spamassassin --lint succeeds in this run; the
-# isolated Bayes test refuses to proceed without it.
-SPAM_LINT_OK=0
-
 pass() { printf 'PASS: %s\n' "$*"; live_passes=$((live_passes + 1)); }
 fail() { printf 'FAIL: %s\n' "$*" >&2; live_failures=$((live_failures + 1)); }
 info() { printf 'INFO: %s\n' "$*"; }
@@ -323,22 +251,6 @@ info() { printf 'INFO: %s\n' "$*"; }
 sa_exec() {
   docker exec --user debian-spamd --env HOME=/var/lib/spamassassin \
     "$SPAM_CONTAINER" "$@"
-}
-sa_exec_i() {
-  docker exec -i --user debian-spamd --env HOME=/var/lib/spamassassin \
-    "$SPAM_CONTAINER" "$@"
-}
-
-resolve_path() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null && return 0
-  fi
-  readlink -f -- "$1" 2>/dev/null || printf '%s\n' "$1"
-}
-
-dump_magic_counter() {
-  printf '%s\n' "$1" | awk -v lab="$2" \
-    'index($0, "non-token data: " lab) && $NF == lab {print $3; exit}'
 }
 
 # Collect every bayes_store_module value from the container's effective
@@ -405,89 +317,6 @@ bayes_backend_module() {
   # be used as the effective backend; callers fail closed on the
   # __undeterminable__ sentinel instead of assuming DBM files.
   printf '__undeterminable__'
-}
-
-# End-to-end delivery is verify-and-report only. This script performs
-# NO automatic deletion of the delivered test message: the dedicated
-# test Maildir lives in the shared vmail tree with no isolation
-# boundary (no exclusive control, other writers possible), so no
-# stat/token check followed by deletion can be made absolute here.
-# The delivered file is therefore left in place for the operator to
-# inspect and remove manually, after printing its pathname and
-# identifying metadata (per-run token, stat dev:ino:size:mtime_sec).
-#
-# Containment is pinned at validation time to the canonical (realpath)
-# Maildir in E2E_TEST_MAILDIR_REAL. Reporting re-resolves the delivered
-# path and refuses (leaving the file exactly as found) unless it is a
-# regular, non-symlink file strictly under that stored Maildir and
-# still carries this run's unique token. Reporting never moves or
-# deletes the file.
-E2E_TEST_MAILDIR=""
-E2E_TEST_MAILDIR_REAL=""
-E2E_TEST_TOKEN=""
-
-# Print pathname + identifying metadata for the delivered file ($1),
-# for manual inspection/removal by the operator. Read-only.
-e2e_report_delivery() {
-  local delivered="${1:-}" tok="${E2E_TEST_TOKEN:-}" stored="${E2E_TEST_MAILDIR_REAL:-}"
-  if [[ -z "$delivered" || -z "$tok" || -z "$stored" ]]; then
-    fail "end-to-end delivery reporting refused: delivered path, test token, and validated Maildir (E2E_TEST_MAILDIR_REAL) must all be set (message, if any, left in place)"
-    return 1
-  fi
-  if [[ ! -f "$delivered" || -L "$delivered" ]]; then
-    fail "end-to-end delivery reporting refused: not a regular non-symlink file: $delivered (left in place)"
-    return 1
-  fi
-  local f_real=""
-  f_real="$(resolve_path "$delivered")"
-  case "$f_real" in
-    "$stored"/*) ;;
-    *)
-      fail "end-to-end delivery reporting refused: $f_real is outside validated test Maildir $stored (left in place)"
-      return 1 ;;
-  esac
-  if ! grep -q --fixed-strings -- "$tok" "$f_real" 2>/dev/null; then
-    fail "end-to-end delivery reporting refused: $f_real does not carry this run's test token $tok (left in place)"
-    return 1
-  fi
-  local meta=""
-  if ! meta="$(stat -c '%d:%i:%s:%Y' "$f_real" 2>/dev/null)" || [[ -z "$meta" ]]; then
-    fail "end-to-end delivery reporting could not stat $f_real (left in place for manual removal)"
-    return 1
-  fi
-  info "end-to-end test message left in place for manual inspection and removal (no automatic deletion by this script):"
-  info "  pathname: $f_real"
-  info "  token: $tok"
-  info "  stat dev:ino:size:mtime_sec: $meta"
-  info "  recipient Maildir: $stored"
-  info "  Remove this file manually after inspection; the script will not delete it."
-  pass "test message delivered and left in place for manual removal: $f_real"
-  return 0
-}
-
-# Single cleanup entry point for the isolated-Bayes opt-in (the only
-# automatic cleanup retained: it removes only the isolated directory
-# this run created). The E2E test message is deliberately NOT cleaned
-# up here -- it is left in place for manual removal (see
-# e2e_report_delivery). Failures are already recorded via fail() inside
-# the helper; this propagates the return code so callers/traps cannot
-# miss it.
-live_optin_cleanup() {
-  local rc=0
-  isolated_cleanup || rc=1
-  return "$rc"
-}
-
-# EXIT trap: retry any retained isolated-Bayes cleanup state, and make
-# a cleanup failure at exit time fail the run (exit 1) instead of
-# silently leaving isolated test data behind. An E2E test message, if
-# one was delivered, is intentionally left in place for manual removal.
-live_exit_trap() {
-  trap - EXIT
-  if ! live_optin_cleanup; then
-    echo "FAIL: isolated Bayes cleanup failed at exit; isolated test data may remain behind (an E2E test message, if any, is intentionally left for manual removal)" >&2
-    exit 1
-  fi
 }
 
 check_postfix() {
@@ -582,7 +411,6 @@ check_container_posture() {
   local lint_out
   if lint_out="$(sa_exec spamassassin --lint 2>&1)"; then
     pass "spamassassin --lint succeeds in the container"
-    SPAM_LINT_OK=1
   else
     fail "spamassassin --lint failed in the container: $lint_out"
   fi
@@ -746,326 +574,6 @@ check_dcc() {
   done
 }
 
-isolated_cleanup() {
-  local d="${ISOLATED_TEST_DIR:-}"
-  [[ -n "$d" ]] || return 0
-  case "$d" in
-    /var/lib/spamassassin/.spamassassin/spam-pipeline-test-*) ;;
-    *)
-      fail "refusing isolated-Bayes cleanup of unexpected path: $d"
-      return 1 ;;
-  esac
-  local rm_out=""
-  if ! rm_out="$(docker exec --user debian-spamd "$SPAM_CONTAINER" rm -rf -- "$d" 2>&1)"; then
-    fail "isolated Bayes cleanup failed for $d: $rm_out (state retained for EXIT-trap retry)"
-    return 1
-  fi
-  # Verify removal. A bare nonzero from "test -e" is NOT proof of
-  # absence: docker/exec failures also exit nonzero. First prove the
-  # exec path itself works, then require test's clean exit 1 with no
-  # output (confirmed absent); anything else is a verification error.
-  if ! docker exec --user debian-spamd "$SPAM_CONTAINER" true >/dev/null 2>&1; then
-    fail "isolated Bayes cleanup could not verify removal of $d (docker exec itself failed; state retained for EXIT-trap retry)"
-    return 1
-  fi
-  local verify_out="" verify_rc=0
-  verify_out="$(docker exec --user debian-spamd "$SPAM_CONTAINER" test -e "$d" 2>&1)" || verify_rc=$?
-  if [[ "$verify_rc" -eq 0 ]]; then
-    fail "isolated Bayes cleanup left $d behind (state retained for EXIT-trap retry)"
-    return 1
-  elif [[ "$verify_rc" -ne 1 || -n "$verify_out" ]]; then
-    fail "isolated Bayes cleanup could not verify removal of $d (verification exit $verify_rc: $verify_out; state retained for EXIT-trap retry)"
-    return 1
-  fi
-  pass "removed isolated Bayes test directory $d (verified)"
-  ISOLATED_TEST_DIR=""
-  return 0
-}
-
-check_bayes_isolated() {
-  if [[ "${SPAM_TEST_BAYES:-0}" != "1" ]]; then
-    info "isolated Bayes test skipped (set SPAM_TEST_BAYES=1 to opt in)"
-    return 0
-  fi
-  if ! command -v docker >/dev/null 2>&1; then
-    fail "SPAM_TEST_BAYES=1 but docker CLI not found"
-    return 0
-  fi
-  # A failed lint means the effective configuration is broken; the
-  # isolated test must not proceed to any write on top of it.
-  if [[ "${SPAM_LINT_OK:-0}" != "1" ]]; then
-    fail "refusing isolated Bayes test: spamassassin --lint has not succeeded in this run (broken effective configuration must not reach learning)"
-    return 0
-  fi
-  # Fail closed on the effective backend BEFORE any write (including
-  # mkdir): in SpamAssassin 4.0.3, --dbpath only overrides bayes_path.
-  # SQL backends use bayes_sql_dsn and Redis uses its own connection
-  # settings, so "isolated" learning against them would write to the
-  # production database despite the pathname guard. BDB is refused too
-  # (vars.db/tokens.db/atime.db/seen.db, not DBM files). Only a
-  # successfully read configuration with no override, or a single
-  # explicit DBM module value, is safely isolated by --dbpath.
-  # Unreadable or conflicting configuration refuses here.
-  local modules_out="" backend="" refusal=""
-  if ! modules_out="$(bayes_configured_modules)"; then
-    refusal="could not read the effective Bayes configuration from the container"
-  else
-    local distinct_count=""
-    distinct_count="$(printf '%s\n' "$modules_out" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
-    if [[ "$distinct_count" -gt 1 ]]; then
-      refusal="conflicting bayes_store_module values in effective configuration: $(printf '%s' "$modules_out" | tr '\n' ' ')"
-    else
-      backend="$(printf '%s\n' "$modules_out" | grep -v '^$' | head -1 || true)"
-      local dsn_out=""
-      if ! dsn_out="$(bayes_has_sql_dsn)"; then
-        refusal="could not read bayes_sql_dsn from the container configuration"
-      elif [[ "$dsn_out" == SET* ]]; then
-        refusal="bayes_sql_dsn is configured (SQL backend would ignore --dbpath isolation)"
-      else
-        local redis_out=""
-        if ! redis_out="$(bayes_has_redis_config)"; then
-          refusal="could not read Redis Bayes settings from the container configuration"
-        elif [[ "$redis_out" == SET* ]]; then
-          refusal="Redis Bayes settings are configured (Redis would ignore --dbpath isolation)"
-        else
-          case "$backend" in
-            ""|*BayesStore::DBM*) ;;
-            *BDB*) refusal="BDB Bayes backend '$backend' is not supported for the isolated test (uses vars.db/tokens.db/atime.db/seen.db, not DBM files)" ;;
-            *SQL*|*MySQL*|*PgSQL*|*SQLite*) refusal="SQL Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
-            *Redis*) refusal="Redis Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
-            *) refusal="unsupported Bayes backend '$backend' (only the default DBM backend is safely isolated by --dbpath)" ;;
-          esac
-        fi
-      fi
-    fi
-  fi
-  if [[ -n "$refusal" ]]; then
-    fail "refusing isolated Bayes test before any learning: $refusal"
-    return 0
-  fi
-  info "effective Bayes backend: ${backend:-Mail::SpamAssassin::BayesStore::DBM (default)} (isolated by --dbpath)"
-  local token="spam-pipeline-test-$(date +%s)-$$"
-  local prod_bayes_path="/var/lib/spamassassin/.spamassassin/bayes"
-  ISOLATED_TEST_DIR="/var/lib/spamassassin/.spamassassin/$token"
-  local dbpath="$ISOLATED_TEST_DIR/bayes-isolated"
-  # Hard safety guards before anything is written: the test database must be
-  # token-named, under the Bayes state directory, and must never resolve to
-  # the production database path. Cleanup runs via the EXIT trap installed
-  # by run_live (live_optin_cleanup), so failures still clean up.
-  if [[ "$dbpath" == "$prod_bayes_path" || "$dbpath" != *"$token"* \
-    || "$ISOLATED_TEST_DIR" != /var/lib/spamassassin/.spamassassin/spam-pipeline-test-* ]]; then
-    fail "refusing isolated Bayes test: unsafe dbpath '$dbpath'"
-    ISOLATED_TEST_DIR=""
-    return 0
-  fi
-  info "isolated Bayes test database: $dbpath (production DB untouched)"
-
-  local spam_msg="From: spamtest-sender@example.invalid
-Subject: spam pipeline isolated bayes test $token
-
-This is spam viagra lottery winner free money offer only today.
-"
-  local ham_msg="From: spamtest-sender@example.invalid
-Subject: spam pipeline isolated bayes ham test $token
-
-Hello, this is an ordinary ham message about a team lunch meeting.
-"
-  if ! sa_exec mkdir -p "$ISOLATED_TEST_DIR"; then
-    fail "could not create isolated Bayes test directory in the container"
-    isolated_cleanup || true
-    return 0
-  fi
-  if printf '%s' "$spam_msg" | sa_exec_i /usr/bin/sa-learn --spam --no-sync --dbpath "$dbpath" >/dev/null 2>&1 \
-    && printf '%s' "$ham_msg" | sa_exec_i /usr/bin/sa-learn --ham --no-sync --dbpath "$dbpath" >/dev/null 2>&1 \
-    && sa_exec /usr/bin/sa-learn --sync --dbpath "$dbpath" >/dev/null 2>&1; then
-    pass "isolated Bayes learning (spam + ham + sync) succeeded"
-  else
-    fail "isolated Bayes learning failed"
-  fi
-
-  # Verify with the supported inspection command for SpamAssassin 4.0.3:
-  # "sa-learn --dump magic" prints backend-independent counters. Do not
-  # suppress failures here, and do not grep the data dump for plaintext
-  # tokens (DBM token values are hex-encoded in that output).
-  local dump_out=""
-  if ! dump_out="$(sa_exec /usr/bin/sa-learn --dump magic --dbpath "$dbpath" 2>&1)"; then
-    fail "sa-learn --dump magic failed on the isolated database: $dump_out"
-  else
-    pass "sa-learn --dump magic succeeded on the isolated database"
-    local nspam="" nham="" ntokens=""
-    nspam="$(dump_magic_counter "$dump_out" nspam)"
-    nham="$(dump_magic_counter "$dump_out" nham)"
-    ntokens="$(dump_magic_counter "$dump_out" ntokens)"
-    local counters_ok=0
-    if [[ "$nspam" =~ ^[0-9]+$ && "$nham" =~ ^[0-9]+$ && "$ntokens" =~ ^[0-9]+$ ]]; then
-      if (( nspam >= 1 && nham >= 1 && ntokens > 0 )); then
-        counters_ok=1
-      fi
-    fi
-    if [[ "$counters_ok" -eq 1 ]]; then
-      pass "isolated Bayes counters after learning: nspam=$nspam nham=$nham ntokens=$ntokens"
-    else
-      fail "isolated Bayes counters unexpected (nspam='${nspam:-?}' nham='${nham:-?}' ntokens='${ntokens:-?}')"
-    fi
-  fi
-
-  # Supplementary DBM file assertions (the backend was already proven
-  # to be DBM/default above; every other backend was refused before
-  # any write, so no DBM fall-through is possible here).
-  if sa_exec test -s "${dbpath}_toks" && sa_exec test -s "${dbpath}_seen"; then
-    pass "isolated Bayes database files were created and are nonempty (DBM backend)"
-  else
-    fail "isolated Bayes database files missing or empty (DBM backend)"
-  fi
-
-  # isolated_cleanup records failures itself, verifies removal, clears
-  # ISOLATED_TEST_DIR only on verified success, and retains state for
-  # the EXIT trap retry on failure.
-  isolated_cleanup || true
-}
-
-check_e2e_delivery() {
-  if [[ "${SPAM_TEST_E2E:-0}" != "1" ]]; then
-    info "end-to-end delivery test skipped (set SPAM_TEST_E2E=1 and SPAM_TEST_RECIPIENT=<dedicated test address> to opt in)"
-    return 0
-  fi
-  local recipient="${SPAM_TEST_RECIPIENT:-}"
-  # Dedicated-recipient guard: well-formed address only, no path tricks.
-  if [[ ! "$recipient" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ \
-    || "$recipient" == *".."* ]]; then
-    fail "SPAM_TEST_E2E=1 requires a well-formed SPAM_TEST_RECIPIENT=<dedicated test address>"
-    return 0
-  fi
-  local localpart="${recipient%%@*}" domain="${recipient#*@}"
-  local localpart_lc domain_lc recipient_lc
-  localpart_lc="$(printf '%s' "$localpart" | tr '[:upper:]' '[:lower:]')"
-  domain_lc="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')"
-  recipient_lc="$localpart_lc@$domain_lc"
-
-  # Dedicated-recipient guard (strict): an explicit operator allowlist
-  # is mandatory -- either the recipient must exactly match
-  # SPAM_TEST_ALLOWED_RECIPIENT, or the localpart must be exactly
-  # "spamtest" AND the domain must exactly match
-  # SPAM_TEST_ALLOWED_DOMAIN. "spamtest@<any-domain>" without an
-  # allowlist is refused, as are lookalikes such as "notspamtest".
-  local allowed_recipient_lc=""
-  if [[ -n "${SPAM_TEST_ALLOWED_RECIPIENT:-}" ]]; then
-    allowed_recipient_lc="$(printf '%s' "$SPAM_TEST_ALLOWED_RECIPIENT" | tr '[:upper:]' '[:lower:]')"
-  fi
-  if [[ -n "$allowed_recipient_lc" ]]; then
-    if [[ "$recipient_lc" != "$allowed_recipient_lc" ]]; then
-      fail "refusing end-to-end test for '$recipient': recipient is not the allowlisted SPAM_TEST_ALLOWED_RECIPIENT ($SPAM_TEST_ALLOWED_RECIPIENT)"
-      return 0
-    fi
-  elif [[ -n "${SPAM_TEST_ALLOWED_DOMAIN:-}" ]]; then
-    if [[ "$localpart_lc" != "spamtest" ]]; then
-      fail "refusing end-to-end test for '$recipient': localpart must be exactly 'spamtest'"
-      return 0
-    fi
-  else
-    fail "refusing end-to-end test for '$recipient': explicit allowlist required — set SPAM_TEST_ALLOWED_RECIPIENT to the exact dedicated test recipient, or set SPAM_TEST_ALLOWED_DOMAIN with localpart exactly 'spamtest'"
-    return 0
-  fi
-  if [[ -n "${SPAM_TEST_ALLOWED_DOMAIN:-}" ]]; then
-    local allowed_domain_lc
-    allowed_domain_lc="$(printf '%s' "$SPAM_TEST_ALLOWED_DOMAIN" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$domain_lc" != "$allowed_domain_lc" ]]; then
-      fail "refusing end-to-end test for '$recipient': domain is not the allowlisted SPAM_TEST_ALLOWED_DOMAIN ($SPAM_TEST_ALLOWED_DOMAIN)"
-      return 0
-    fi
-  fi
-
-  # Strict Maildir containment, no fallback: the Dovecot mail path is
-  # domain-qualified (<vmail>/<domain>/<user>/Maildir), so only that
-  # exact canonical location is accepted. A legacy
-  # <vmail>/<user>/Maildir is never used, and a Maildir that resolves
-  # (via symlinks) anywhere else is refused. The canonical path is
-  # pinned for delivery reporting (see e2e_report_delivery).
-  local vroot_real maildir=""
-  vroot_real="$(resolve_path "$VMAIL_ROOT")"
-  local candidate="$VMAIL_ROOT/$domain_lc/$localpart_lc/Maildir" candidate_real=""
-  if [[ -d "$candidate" ]]; then
-    candidate_real="$(resolve_path "$candidate")"
-    if [[ "$candidate_real" == "$vroot_real/$domain_lc/$localpart_lc/Maildir" ]]; then
-      maildir="$candidate"
-    else
-      fail "test recipient Maildir resolves outside strict containment: $candidate_real (expected $vroot_real/$domain_lc/$localpart_lc/Maildir)"
-      return 0
-    fi
-  fi
-  if [[ -z "$maildir" ]]; then
-    fail "test recipient Maildir does not exist (refusing to create it, use a fallback, or use another mailbox): $VMAIL_ROOT/$domain_lc/$localpart_lc/Maildir"
-    return 0
-  fi
-  if ! command -v python3 >/dev/null 2>&1; then
-    fail "python3 not found; cannot submit the end-to-end test message"
-    return 0
-  fi
-
-  local token="spam-pipeline-test-$(date +%s)-$$"
-  E2E_TEST_MAILDIR="$maildir"
-  E2E_TEST_MAILDIR_REAL="$candidate_real"
-  E2E_TEST_TOKEN="$token"
-  local msgid="<$token@$domain_lc>"
-  local port="${SPAM_TEST_SMTP_PORT:-25}"
-  info "submitting one clean test message SMTP 127.0.0.1:$port -> $recipient (token $token)"
-  if ! python3 - "$recipient" "$domain_lc" "$token" "$msgid" "$port" <<'PY'
-import smtplib
-import sys
-
-recipient, domain, token, msgid, port = sys.argv[1:6]
-message = (
-    f"From: spamtest-sender@{domain}\r\n"
-    f"To: {recipient}\r\n"
-    f"Subject: spam pipeline end-to-end test {token}\r\n"
-    f"Message-ID: {msgid}\r\n"
-    f"X-Spam-Pipeline-Test: {token}\r\n"
-    "\r\n"
-    "Hello, this is a clean end-to-end delivery test message from the\n"
-    "spam pipeline test entrypoint. It should be delivered to Inbox.\n"
-)
-try:
-    with smtplib.SMTP("127.0.0.1", int(port), timeout=15) as smtp:
-        smtp.sendmail(f"spamtest-sender@{domain}", [recipient], message)
-except Exception as exc:  # connection refused, SMTP errors, timeouts, ...
-    print(f"SMTP submission error: {exc}", file=sys.stderr)
-    sys.exit(1)
-PY
-  then
-    fail "SMTP submission of the end-to-end test message failed"
-    return 0
-  fi
-  pass "test message accepted by local SMTP"
-
-  local delivered="" tries=0
-  while [[ $tries -lt 15 ]]; do
-    delivered="$(grep -rl --fixed-strings -- "$token" \
-      "$E2E_TEST_MAILDIR_REAL/new" "$E2E_TEST_MAILDIR_REAL/cur" \
-      "$E2E_TEST_MAILDIR_REAL/.Spam/new" "$E2E_TEST_MAILDIR_REAL/.Spam/cur" \
-      2>/dev/null | head -1 || true)"
-    [[ -n "$delivered" ]] && break
-    tries=$((tries + 1))
-    sleep 2
-  done
-  if [[ -z "$delivered" ]]; then
-    fail "test message not delivered to $E2E_TEST_MAILDIR_REAL within ~30s"
-    return 0
-  fi
-  pass "test message delivered: $delivered"
-  case "$delivered" in
-    *"/.Spam/"*)
-      fail "clean test message was filed into the Spam folder by Sieve (expected Inbox)" ;;
-    *)
-      pass "clean test message delivered to Inbox (outside the Spam folder)" ;;
-  esac
-
-  # Leave the delivered message in place for the operator: print its
-  # pathname and identifying metadata for manual removal. This script
-  # performs no automatic deletion of E2E deliveries (see
-  # e2e_report_delivery). Reporting failures are recorded via fail().
-  e2e_report_delivery "$delivered" || true
-}
-
 run_live() {
   SPAM_CONTAINER="${SPAMASSASSIN_CONTAINER:-spamassassin}"
   POSTFIX_DIR="${POSTFIX_DIR:-/etc/postfix}"
@@ -1073,20 +581,11 @@ run_live() {
   DOVECOT_SIEVE="${DOVECOT_SIEVE:-/etc/dovecot/sieve/global.sieve}"
   BAYES_HOST_DIR="${BAYES_HOST_DIR:-/docker/spamassassin-bayes}"
   DCC_HOST_DIR="${DCC_HOST_DIR:-/docker/spamassassin-dcc}"
-  VMAIL_ROOT="${VMAIL_ROOT:-/home/vmail}"
-  # The isolated-Bayes opt-in cleans up after itself even on
-  # failure/interruption; cleanup failures fail the run (see
-  # live_exit_trap). An E2E test message is intentionally left in
-  # place for manual removal.
-  trap live_exit_trap EXIT
-
-  echo "Spam pipeline live checks (read-only by default)"
+  echo "Spam pipeline live checks (read-only)"
   echo "  container:    $SPAM_CONTAINER"
   echo "  postfix dir:  $POSTFIX_DIR"
   echo "  bayes mount:  $BAYES_HOST_DIR"
   echo "  dcc mount:    $DCC_HOST_DIR"
-  echo "  isolated Bayes opt-in: ${SPAM_TEST_BAYES:-0} (SPAM_TEST_BAYES=1)"
-  echo "  end-to-end opt-in:     ${SPAM_TEST_E2E:-0} (SPAM_TEST_E2E=1 + SPAM_TEST_RECIPIENT)"
   echo
 
   check_postfix
@@ -1094,9 +593,6 @@ run_live() {
   check_container_posture
   check_bayes_mount
   check_dcc
-  check_bayes_isolated
-  check_e2e_delivery
-
   echo
   echo "Live checks: $live_passes passed, $live_failures failed"
   [[ "$live_failures" -eq 0 ]]
