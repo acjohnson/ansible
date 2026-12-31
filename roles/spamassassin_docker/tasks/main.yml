@@ -50,6 +50,9 @@
   loop_control:
     loop_var: spamassassin_config_item
 
+- name: Bootstrap Spamassassin
+  include_tasks: "bootstrap.yml"
+
 - name: Create spamassassin container
   include_role:
     name: create_container
@@ -78,6 +81,3 @@
     state: absent
   become: yes
   when: ansible_facts['os_family'] == "Debian"
-
-- name: Bootstrap Spamassassin
-  include_tasks: "bootstrap.yml"
