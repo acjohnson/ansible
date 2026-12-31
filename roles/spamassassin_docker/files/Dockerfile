@@ -22,6 +22,8 @@ RUN apt update && \
     ./configure --with-uid=debian-spamd --homedir=/var/dcc && \
     make -j"$(nproc)" && \
     make install && \
+    mkdir -p /usr/local/libexec && \
+    cp /var/dcc/libexec/dccifd /usr/local/libexec/dccifd && \
     cd / && \
     rm -rf /tmp/dcc-* /tmp/dcc.tar.Z && \
     apt purge -y build-essential wget libwrap0-dev ncompress && \
@@ -35,4 +37,4 @@ RUN apt update && \
 
 EXPOSE 783
 
-CMD ["/bin/sh", "-c", "runuser -u debian-spamd -- /var/dcc/libexec/dccifd ; sleep 1 ; exec /etc/init.d/spamassassin start"]
+CMD ["/bin/sh", "-c", "runuser -u debian-spamd -- /usr/local/libexec/dccifd ; sleep 1 ; exec /etc/init.d/spamassassin start"]
