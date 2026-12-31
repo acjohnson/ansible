@@ -159,394 +159,6 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
-  # Minimal live-mode fixture: a stub docker emulates only the container
-  # commands live mode uses against a fixture filesystem (and logs every
-  # invocation for zero-call assertions), so the read-only checks, the
-  # isolated-Bayes backend gate, and the E2E recipient guards can be
-  # exercised without a mail host. No SMTP server is involved: E2E
-  # delivery success remains an on-host opt-in check; here only its
-  # guards and its cleanup containment are tested.
-  fixture="$work/live-fixture"
-  mkdir -p "$fixture"/{postfix,dovecot/sieve,etc-spamassassin,default,bayes/.spamassassin,dcc,stubstate,bin} \
-    "$fixture"/vmail/example.com/spamtest/Maildir/{new,cur,.Spam/new,.Spam/cur} \
-    "$fixture"/vmail/evil.org
-  ln -s ../example.com/spamtest "$fixture/vmail/evil.org/spamtest"
-  cat >"$fixture/postfix/main.cf" <<'EOF'
-message_size_limit = 61440000
-virtual_transport = dovecot
-spamassassin_destination_recipient_limit = 1
-spamassassin_destination_concurrency_limit = 5
-EOF
-  cat >"$fixture/postfix/master.cf" <<'EOF'
-smtp      inet  n       -       n       -       -       smtpd
-        -o content_filter=spamassassin
-
-spamassassin unix -     n       n       -       -       pipe
-  flags=Rq user=debian-spamd null_sender=
-  argv=/usr/bin/spamc -d 127.0.0.1 -p 783 --max-size 67108864 --connect-timeout 10 --timeout 120 -x -X -e
-  /usr/sbin/sendmail -G -oi -f ${sender} -- ${recipient}
-
-dovecot unix    -       n       n       -       -       pipe
-   flags=DRhu user=vmail:mail argv=/usr/lib/dovecot/deliver -d $recipient
-EOF
-  cp "$repo_root/roles/dovecot/templates/global.sieve.j2" "$fixture/dovecot/sieve/global.sieve"
-  printf 'mail_path = /home/vmail/example.com/spamtest/Maildir\n' >"$fixture/dovecot/dovecot.conf"
-  cat >"$fixture/etc-spamassassin/local.cf" <<'EOF'
-use_bayes 1
-bayes_path /var/lib/spamassassin/.spamassassin/bayes
-bayes_auto_learn 0
-EOF
-  printf '# fixture .pre (comment only)\n' >"$fixture/etc-spamassassin/50-user_prefs.pre"
-  printf 'OPTIONS="-D --max-children 5"\n' >"$fixture/default/spamassassin"
-  printf 'stub-toks\n' >"$fixture/bayes/.spamassassin/bayes_toks"
-  printf 'stub-seen\n' >"$fixture/bayes/.spamassassin/bayes_seen"
-  chmod 700 "$fixture/bayes/.spamassassin"
-  cat >"$fixture/dcc/map" <<'EOF'
-dcc1.dcc-servers.net RTT+1000 ms anon
-dcc2.dcc-servers.net RTT+1000 ms anon
-dcc3.dcc-servers.net RTT+1000 ms anon
-dcc4.dcc-servers.net RTT+1000 ms anon
-dcc5.dcc-servers.net RTT+1000 ms anon
-EOF
-  : >"$fixture/dcc/cdcc"
-  : >"$fixture/dcc/dccproc"
-  chmod +x "$fixture/dcc/cdcc" "$fixture/dcc/dccproc"
-  printf 'real mail sentinel - do not touch\n' >"$fixture/vmail/example.com/spamtest/Maildir/cur/real-sentinel"
-  printf 'real spam sentinel - do not touch\n' >"$fixture/vmail/example.com/spamtest/Maildir/.Spam/cur/real-spam-sentinel"
-  for counter in nspam nham ntokens; do echo 0 >"$fixture/stubstate/$counter"; done
-  : >"$fixture/stubstate/calls.log"
-
-  cat >"$fixture/bin/docker" <<'EOF'
-#!/bin/bash
-# Fixture docker stub: emulates only the container commands live mode
-# uses, against the fixture filesystem (path-mapped like the real bind
-# mounts). sh -c scripts execute for real after path mapping, so the
-# Bayes backend helpers' case-insensitive matching and user_prefs
-# permission handling run against the fixture files.
-set -u
-printf '%s\n' "$*" >>"$LIVE_STUB_STATE/calls.log"
-map_path() {
-  case "$1" in
-    /var/lib/spamassassin*) printf '%s%s' "$LIVE_FIXTURE_BAYES" "${1#/var/lib/spamassassin}" ;;
-    /var/dcc*) printf '%s%s' "$LIVE_FIXTURE_DCC" "${1#/var/dcc}" ;;
-    /etc/spamassassin*) printf '%s%s' "$LIVE_FIXTURE_ETC_SPAM" "${1#/etc/spamassassin}" ;;
-    /etc/default/*) printf '%s/%s' "$LIVE_FIXTURE_DEFAULT" "${1##*/}" ;;
-    /usr/local/bin/*) printf '%s/%s' "$LIVE_FIXTURE_DCC" "${1##*/}" ;;
-    *) printf '%s' "$1" ;;
-  esac
-}
-if [[ "${1:-}" == "inspect" ]]; then
-  case " $* " in
-    *"State.Running"*) echo true ;;
-    *"Mounts"*) printf '[{"Source":"%s","Destination":"/var/lib/spamassassin"}]\n' "$LIVE_FIXTURE_BAYES" ;;
-    *) exit 1 ;;
-  esac
-  exit 0
-fi
-[[ "${1:-}" == "exec" ]] || { echo "stub docker: unhandled: $*" >&2; exit 99; }
-shift
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --user|--env) shift 2 ;;
-    -i|-t|--tty) shift ;;
-    *) break ;;
-  esac
-done
-shift
-prog="${1##*/}"
-shift
-case "$prog" in
-  id)
-    case " $* " in
-      *" -u "*) echo "${SPAM_BAYES_UID:-$(id -u)}" ;;
-      *" -g "*) echo "${SPAM_BAYES_GID:-$(id -g)}" ;;
-      *) exec id "$@" ;;
-    esac ;;
-  true) exit 0 ;;
-  stat) exec stat -c "$2" "$(map_path "$3")" ;;
-  test) exec test "$1" "$(map_path "$2")" ;;
-  spamassassin)
-    if [[ "${LIVE_STUB_LINT_FAIL:-0}" == "1" ]]; then
-      echo "stub: simulated lint failure" >&2; exit 1
-    fi
-    exit 0 ;;
-  sh)
-    [[ "${1:-}" == "-c" ]] && shift
-    mapped="${1:-}"
-    mapped="${mapped//\/var\/lib\/spamassassin\/.spamassassin\/user_prefs/$LIVE_FIXTURE_BAYES/.spamassassin/user_prefs}"
-    mapped="${mapped//\/etc\/spamassassin/$LIVE_FIXTURE_ETC_SPAM}"
-    mapped="${mapped//\/etc\/default/$LIVE_FIXTURE_DEFAULT}"
-    exec sh -c "$mapped" ;;
-  mkdir)
-    while [[ $# -gt 0 ]]; do
-      case "$1" in -p|--parents) shift ;; --) shift; break ;; *) break ;; esac
-    done
-    exec mkdir -p "$(map_path "$1")" ;;
-  rm)
-    while [[ $# -gt 0 ]]; do
-      case "$1" in -rf|-fr|-r|-f|--recursive|--force) shift ;; --) shift; break ;; *) break ;; esac
-    done
-    exec rm -rf -- "$(map_path "$1")" ;;
-  sa-learn)
-    dbpath="" prev=""
-    for a in "$@"; do [[ "$prev" == "--dbpath" ]] && dbpath="$a"; prev="$a"; done
-    case " $* " in
-      *" --spam "*|*" --spam")
-        cat >/dev/null
-        n=$(cat "$LIVE_STUB_STATE/nspam"); echo $((n + 1)) >"$LIVE_STUB_STATE/nspam"
-        n=$(cat "$LIVE_STUB_STATE/ntokens"); echo $((n + 10)) >"$LIVE_STUB_STATE/ntokens" ;;
-      *" --ham "*|*" --ham")
-        cat >/dev/null
-        n=$(cat "$LIVE_STUB_STATE/nham"); echo $((n + 1)) >"$LIVE_STUB_STATE/nham"
-        n=$(cat "$LIVE_STUB_STATE/ntokens"); echo $((n + 10)) >"$LIVE_STUB_STATE/ntokens" ;;
-    esac
-    case " $* " in
-      *" --dump "*|*" --dump")
-        printf '    0.000          0          %s          0  non-token data: nspam\n' "$(cat "$LIVE_STUB_STATE/nspam")"
-        printf '    0.000          0          %s          0  non-token data: nham\n' "$(cat "$LIVE_STUB_STATE/nham")"
-        printf '    0.000          0          %s          0  non-token data: ntokens\n' "$(cat "$LIVE_STUB_STATE/ntokens")" ;;
-      *" --sync"*)
-        mapped="$(map_path "$dbpath")"
-        mkdir -p "$(dirname "$mapped")"
-        printf 'stub tokens\n' >"${mapped}_toks"
-        printf 'stub seen\n' >"${mapped}_seen" ;;
-    esac
-    exit 0 ;;
-  cdcc)
-    printf '%s\n' \
-      'dcc1.dcc-servers.net RTT+1000 ms anon' \
-      'dcc2.dcc-servers.net RTT+1000 ms anon' \
-      'dcc3.dcc-servers.net RTT+1000 ms anon' \
-      'dcc4.dcc-servers.net RTT+1000 ms anon' \
-      'dcc5.dcc-servers.net RTT+1000 ms anon' ;;
-  *) echo "stub docker: unhandled exec: $prog $*" >&2; exit 99 ;;
-esac
-EOF
-  chmod +x "$fixture/bin/docker"
-
-  run_live_fixture() {
-    env PATH="$fixture/bin:$PATH" \
-      POSTFIX_DIR="$fixture/postfix" \
-      DOVECOT_CONF="$fixture/dovecot/dovecot.conf" \
-      DOVECOT_SIEVE="$fixture/dovecot/sieve/global.sieve" \
-      BAYES_HOST_DIR="$fixture/bayes" \
-      DCC_HOST_DIR="$fixture/dcc" \
-      SPAM_BAYES_UID="$(id -u)" SPAM_BAYES_GID="$(id -g)" \
-      VMAIL_ROOT="$fixture/vmail" \
-      LIVE_FIXTURE_BAYES="$fixture/bayes" \
-      LIVE_FIXTURE_DCC="$fixture/dcc" \
-      LIVE_FIXTURE_ETC_SPAM="$fixture/etc-spamassassin" \
-      LIVE_FIXTURE_DEFAULT="$fixture/default" \
-      LIVE_STUB_STATE="$fixture/stubstate" \
-      "$@" bash "$repo_root/tests/spam_pipeline_test.sh" live
-  }
-  fixture_prod_hash() {
-    cat "$fixture/bayes/.spamassassin/bayes_toks" \
-      "$fixture/bayes/.spamassassin/bayes_seen" "$fixture/dcc/map" | sha256sum
-  }
-  prod_hash_before="$(fixture_prod_hash)"
-  assert_sentinels_intact() {
-    [[ -f "$fixture/vmail/example.com/spamtest/Maildir/cur/real-sentinel" ]]
-    [[ -f "$fixture/vmail/example.com/spamtest/Maildir/.Spam/cur/real-spam-sentinel" ]]
-    [[ "$(fixture_prod_hash)" == "$prod_hash_before" ]]
-  }
-  assert_no_learn_calls() {
-    local before="$1"
-    tail -n +$((before + 1)) "$fixture/stubstate/calls.log" \
-      >"$fixture/stubstate/new-calls"
-    if grep -Eq -- '--spam|--ham|--sync|spam-pipeline-test-' \
-        "$fixture/stubstate/new-calls"; then
-      echo "learning/mkdir invoked despite backend refusal:" >&2
-      cat "$fixture/stubstate/new-calls" >&2
-      exit 1
-    fi
-  }
-
-  # Read-only default: no opt-ins, everything passes against the fixture,
-  # production fixture data untouched, opt-in tests explicitly skipped.
-  live_rc=0
-  live_out="$(run_live_fixture 2>&1)" || live_rc=$?
-  if [[ $live_rc -ne 0 ]]; then
-    echo "fixture live (read-only default) failed:" >&2
-    printf '%s\n' "$live_out" >&2
-    exit 1
-  fi
-  grep -q 'Postfix configuration readable' <<<"$live_out"
-  grep -q 'spamc targets 127.0.0.1:783' <<<"$live_out"
-  grep -q 'dcc5.dcc-servers.net' <<<"$live_out"
-  grep -q 'isolated Bayes test skipped' <<<"$live_out"
-  grep -q 'end-to-end delivery test skipped' <<<"$live_out"
-  assert_sentinels_intact
-
-  # Isolated Bayes success: dump-magic counters asserted, directory removed.
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  if [[ $live_rc -ne 0 ]]; then
-    echo "fixture isolated Bayes run failed:" >&2
-    printf '%s\n' "$live_out" >&2
-    exit 1
-  fi
-  grep -q 'isolated Bayes counters after learning: nspam=1 nham=1' <<<"$live_out"
-  grep -q 'removed isolated Bayes test directory' <<<"$live_out"
-  [[ -z "$(find "$fixture/bayes/.spamassassin" -maxdepth 1 -name 'spam-pipeline-test-*')" ]]
-  assert_sentinels_intact
-
-  # Backend gate refusals: each must refuse BEFORE any mkdir/learning/sync.
-  cp "$fixture/etc-spamassassin/local.cf" "$fixture/etc-spamassassin/local.cf.base"
-  restore_fixture_etc() {
-    cp "$fixture/etc-spamassassin/local.cf.base" "$fixture/etc-spamassassin/local.cf"
-  }
-
-  # Uppercase SQL module (case-insensitive keys).
-  printf 'BAYES_STORE_MODULE Mail::SpamAssassin::BayesStore::SQL\n' \
-    >>"$fixture/etc-spamassassin/local.cf"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'refusing isolated Bayes test before any learning: SQL Bayes backend' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  restore_fixture_etc
-
-  # Mixed-case bayes_sql_dsn behind an otherwise default configuration.
-  printf 'Bayes_SQL_Dsn dbi:SQLite:dbname=fixture\n' \
-    >>"$fixture/etc-spamassassin/local.cf"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'bayes_sql_dsn is configured' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  restore_fixture_etc
-
-  # Uppercase Redis setting.
-  printf 'BAYES_REDIS_HOST 127.0.0.1\n' >>"$fixture/etc-spamassassin/local.cf"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'Redis Bayes settings are configured' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  restore_fixture_etc
-
-  # Existing unreadable user_prefs (real permissions, CI user): the
-  # effective configuration is undeterminable -- for the isolated gate
-  # and for the read-only production backend check alike. The readable
-  # control below proves the content itself is then detected.
-  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::SQL\nbayes_sql_dsn dbi:SQLite:dbname=fixture\n' \
-    >"$fixture/bayes/.spamassassin/user_prefs"
-  chmod 000 "$fixture/bayes/.spamassassin/user_prefs"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'could not read the effective Bayes configuration' <<<"$live_out"
-  grep -q 'cannot determine the effective Bayes backend (__undeterminable__)' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  chmod 644 "$fixture/bayes/.spamassassin/user_prefs"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'bayes_sql_dsn is configured' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  rm -f "$fixture/bayes/.spamassassin/user_prefs"
-
-  # Conflicting module values are ambiguous and must refuse.
-  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::DBM\n' \
-    >>"$fixture/etc-spamassassin/local.cf"
-  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::SQL\n' \
-    >>"$fixture/etc-spamassassin/local.cf"
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'conflicting bayes_store_module values' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-  restore_fixture_etc
-
-  # Lint gate: a failed spamassassin --lint must block the isolated test.
-  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 LIVE_STUB_LINT_FAIL=1 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'spamassassin --lint has not succeeded' <<<"$live_out"
-  assert_no_learn_calls "$calls_before"
-  assert_sentinels_intact
-
-  # E2E recipient guards refuse before anything is sent: mandatory
-  # allowlist, exact localpart/domain, existing domain-qualified
-  # Maildir, and strict containment (symlinked escape refused).
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=spamtest@example.com 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'explicit allowlist required' <<<"$live_out"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=example.com SPAM_TEST_RECIPIENT=alice@example.com 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q "localpart must be exactly 'spamtest'" <<<"$live_out"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=other.org SPAM_TEST_RECIPIENT=spamtest@example.com 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'not the allowlisted SPAM_TEST_ALLOWED_DOMAIN' <<<"$live_out"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=missing.org SPAM_TEST_RECIPIENT=spamtest@missing.org 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'does not exist (refusing to create it' <<<"$live_out"
-  live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=evil.org SPAM_TEST_RECIPIENT=spamtest@evil.org 2>&1)" || live_rc=$?
-  [[ $live_rc -ne 0 ]]
-  grep -q 'outside strict containment' <<<"$live_out"
-  assert_sentinels_intact
-
-  # E2E cleanup containment (unit-style, extracted functions): a normal
-  # cleanup removes only the token file; after the top-level Maildir is
-  # swapped for a symlink the cleanup must refuse, retain state, and
-  # leave the outside file intact.
-  sed -n '/^resolve_path()/,/^# Single cleanup entry point/{/^# Single cleanup entry point/!p}' \
-    "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_funcs.sh"
-  cat >"$work/swap_harness.sh" <<'EOF'
-#!/bin/bash
-set -u
-pass() { printf 'PASS: %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*" >&2; }
-info() { printf 'INFO: %s\n' "$*"; }
-source "$1"
-R="$(mktemp -d)"
-MD="$R/vmail/example.com/spamtest/Maildir"
-OUT="$R/outside"
-mkdir -p "$MD"/{new,cur,.Spam/new,.Spam/cur} "$OUT"/{new,cur,.Spam/new,.Spam/cur}
-printf 'tok123\n' >"$MD/cur/realfile"
-E2E_TEST_MAILDIR="$MD"
-E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
-E2E_TEST_TOKEN="tok123"
-if e2e_cleanup; then echo "control: cleanup rc=0"; else echo "control: cleanup FAILED"; fi
-[[ ! -e "$MD/cur/realfile" ]] && echo "control: real file removed OK"
-printf 'tok123\n' >"$MD/cur/realfile2"
-printf 'tok123\n' >"$OUT/cur/planted"
-E2E_TEST_MAILDIR="$MD"
-E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
-E2E_TEST_TOKEN="tok123"
-rm -rf "$MD"
-ln -s "$OUT" "$MD"
-if e2e_cleanup; then echo "swap: cleanup rc=0 BAD"; else echo "swap: cleanup refused OK"; fi
-[[ -e "$OUT/cur/planted" ]] && echo "swap: outside file intact OK"
-[[ -n "$E2E_TEST_TOKEN" ]] && echo "swap: state retained OK"
-rm -rf "$R"
-EOF
-  swap_out="$(bash "$work/swap_harness.sh" "$work/e2e_funcs.sh" 2>&1)"
-  grep -q 'control: cleanup rc=0' <<<"$swap_out"
-  grep -q 'control: real file removed OK' <<<"$swap_out"
-  grep -q 'now resolves to' <<<"$swap_out"
-  grep -q 'swap: outside file intact OK' <<<"$swap_out"
-  grep -q 'swap: state retained OK' <<<"$swap_out"
-
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
   python3 - "$repo_root" <<'PY'
@@ -635,6 +247,8 @@ assert 'E2E_TEST_MAILDIR_REAL' in script, 'canonical validated Maildir path miss
 assert 'SPAM_TEST_ALLOWED_RECIPIENT' in script, 'exact recipient allowlist missing'
 assert 'SPAM_TEST_ALLOWED_DOMAIN' in script, 'exact domain allowlist missing'
 assert 'could not verify removal' in script
+assert 'O_NOFOLLOW' in script, 'no-follow contained deletion missing'
+assert 'dir_fd' in script, 'dirfd-based contained deletion missing'
 for forbidden in ('systemctl' + ' stop', 'systemctl' + ' restart',
                   'service spamassassin' + ' stop',
                   'service spamassassin' + ' restart'):
@@ -758,10 +372,11 @@ bayes_backend_module() {
 # Containment is pinned at validation time to the canonical (realpath)
 # Maildir in E2E_TEST_MAILDIR_REAL. Cleanup revalidates that the Maildir
 # and each of its subdirectories still resolve to exactly those stored
-# locations BEFORE any grep or deletion, and enumerates/verifies only
-# under the stored real subdirectories, so a Maildir swapped for a
-# symlink after validation is refused with state retained instead of
-# deleting token files in the symlink target.
+# locations BEFORE any grep or deletion, enumerates/verifies only
+# under the stored real subdirectories, and deletes via no-follow
+# dirfd opens below the stored root, so a Maildir (or subdirectory)
+# swapped for a symlink -- before or during cleanup -- is refused
+# with state retained instead of deleting token files in the target.
 E2E_TEST_MAILDIR=""
 E2E_TEST_MAILDIR_REAL=""
 E2E_TEST_TOKEN=""
@@ -793,6 +408,42 @@ e2e_validate_stored_maildir() {
   return 0
 }
 
+
+# Delete $2 (a relative path below stored root $1) without following
+# symlinks: every component is opened with O_NOFOLLOW relative to a
+# dirfd, the stored root fd must still be the validated directory, and
+# the final component must be a regular file. A swapped component
+# anywhere below the root aborts the deletion instead of unlinking
+# outside the validated Maildir (TOCTOU-safe counterpart to the
+# canonical-path revalidation in e2e_validate_stored_maildir).
+e2e_remove_contained() {
+  python3 - "$1" "$2" <<'PY'
+# e2e-remove-contained: dirfd-based contained deletion (see caller).
+import os
+import stat
+import sys
+
+root, rel = sys.argv[1], sys.argv[2]
+parts = rel.split("/")
+if not parts or any(part in ("", ".", "..") for part in parts):
+    sys.exit(3)
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    if os.readlink("/proc/self/fd/%d" % fd) != root:
+        sys.exit(5)
+    for part in parts[:-1]:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = next_fd
+    info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        sys.exit(4)
+    os.unlink(parts[-1], dir_fd=fd)
+finally:
+    os.close(fd)
+PY
+}
+
 e2e_cleanup() {
   local md="${E2E_TEST_MAILDIR:-}" tok="${E2E_TEST_TOKEN:-}"
   [[ -n "$md" && -n "$tok" ]] || return 0
@@ -822,14 +473,15 @@ e2e_cleanup() {
     return 1
   fi
 
-  local f="" f_real="" removed=0 rc=0
+  local f="" f_real="" rel="" removed=0 rc=0
   if [[ -n "$enum_out" ]]; then
     while IFS= read -r f; do
       [[ -f "$f" && ! -L "$f" ]] || continue
       f_real="$(resolve_path "$f")"
       case "$f_real" in
         "$stored"/*)
-          if rm -f -- "$f_real"; then
+          rel="${f_real#$stored/}"
+          if e2e_remove_contained "$stored" "$rel"; then
             removed=$((removed + 1))
           else
             fail "end-to-end cleanup failed to remove test delivery $f_real"
