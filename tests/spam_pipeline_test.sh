@@ -17,13 +17,13 @@
 #       Learn test messages into an isolated Bayes database created under
 #       the mounted state directory (never the production database), verify
 #       it, then remove only that isolated directory.
-#   SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=spamtest@<domain>
+#   SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=<addr> SPAM_TEST_ALLOWED_RECIPIENT=<addr>
 #       Send one clean and one GTUBE test message to a dedicated test
-#       recipient. The recipient must be exactly "spamtest@<domain>"
-#       (localpart exactly "spamtest") or exactly match the operator
-#       allowlist SPAM_TEST_ALLOWED_RECIPIENT, the domain must match
-#       SPAM_TEST_ALLOWED_DOMAIN when set, and the domain-qualified
-#       Maildir must already exist and canonically resolve to exactly
+#       recipient. An explicit allowlist is mandatory: the recipient
+#       must exactly match SPAM_TEST_ALLOWED_RECIPIENT, or its localpart
+#       must be exactly "spamtest" with its domain exactly matching
+#       SPAM_TEST_ALLOWED_DOMAIN. The domain-qualified Maildir must
+#       already exist and canonically resolve to exactly
 #       <vmail>/<domain>/<user>/Maildir (no fallback). Verify Inbox
 #       delivery for the clean message and Spam-folder delivery with
 #       spam headers for the GTUBE message, then remove only the
@@ -44,13 +44,11 @@ Usage: tests/spam_pipeline_test.sh [ci|live|--help]
 Live-mode opt-ins (never enabled by default):
   SPAM_TEST_BAYES=1                     isolated Bayes learning test
   SPAM_TEST_E2E=1                       end-to-end delivery test
-  SPAM_TEST_RECIPIENT=spamtest@domain   dedicated test recipient (required
-                                        with SPAM_TEST_E2E=1; localpart must
-                                        be exactly "spamtest", or the
-                                        recipient must exactly match
-                                        SPAM_TEST_ALLOWED_RECIPIENT)
-  SPAM_TEST_ALLOWED_RECIPIENT=...       exact recipient allowlist (optional)
-  SPAM_TEST_ALLOWED_DOMAIN=...          exact domain allowlist (optional)
+  SPAM_TEST_RECIPIENT=<addr>            dedicated test recipient (required
+                                        with SPAM_TEST_E2E=1)
+  SPAM_TEST_ALLOWED_RECIPIENT=<addr>    REQUIRED exact recipient allowlist,
+                                        or SPAM_TEST_ALLOWED_DOMAIN=<domain>
+                                        with localpart exactly "spamtest"
 Via the Makefile:  make spam-test-ci | make spam-test-live
 EOF
 }
@@ -248,6 +246,20 @@ fi
 exec /bin/rm "$@"
 EOF
   chmod +x "$fixture/bin/rm"
+  # Targeted grep failure injection for the e2e cleanup *verification*
+  # grep only (invoked as: grep -r --fixed-strings -l -- <token> <dirs>).
+  # Delivery polling uses "grep -rl --fixed-strings" and is unaffected.
+  cat >"$fixture/bin/grep" <<'EOF'
+#!/bin/bash
+if [[ "${LIVE_STUB_GREP_FAIL:-0}" == "1" ]]; then
+  case " $* " in
+    *" -r --fixed-strings -l "*)
+      echo "stub grep: simulated verification error" >&2; exit 2 ;;
+  esac
+fi
+exec /usr/bin/grep "$@"
+EOF
+  chmod +x "$fixture/bin/grep"
 
   cat >"$fixture/bin/docker" <<'EOF'
 #!/bin/bash
@@ -305,6 +317,9 @@ case "$cmd" in
         ;;
       test)
         shift
+        if [[ "${1:-}" == "-e" && "${LIVE_STUB_VERIFY_FAIL:-0}" == "1" ]]; then
+          echo "stub: simulated docker verification error" >&2; exit 125
+        fi
         mapped="$(map_path "$2")"
         test "$1" "$mapped"
         ;;
@@ -316,6 +331,11 @@ case "$cmd" in
         stat -c "$fmt" "$mapped"
         ;;
       spamassassin)
+        if [[ "${LIVE_STUB_LINT_FAIL:-0}" == "1" ]]; then
+          echo "stub: simulated lint failure" >&2; exit 1
+        fi
+        exit 0 ;;
+      true)
         exit 0 ;;
       cdcc)
         printf '%s\n' \
@@ -382,12 +402,23 @@ case "$cmd" in
         script="${1:-}"
         case "$script" in
           *bayes_sql_dsn*)
-            grep -q '^bayes_sql_dsn' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null ;;
+            if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
+              echo "stub: simulated config read error" >&2; exit 2
+            fi
+            if grep -q '^bayes_sql_dsn' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null; then echo SET; fi
+            exit 0 ;;
           *bayes_redis*)
-            grep -qi '^bayes_redis' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null ;;
+            if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
+              echo "stub: simulated config read error" >&2; exit 2
+            fi
+            if grep -qi '^bayes_redis' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null; then echo SET; fi
+            exit 0 ;;
           *bayes_store_module*)
+            if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
+              echo "stub: simulated config read error" >&2; exit 2
+            fi
             sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' \
-              "$LIVE_FIXTURE_ETC_SPAM/local.cf" | head -1 ;;
+              "$LIVE_FIXTURE_ETC_SPAM/local.cf" ;;
           *bayes_path*)
             grep -q 'bayes_path /var/lib/spamassassin/.spamassassin/bayes' \
               "$LIVE_FIXTURE_ETC_SPAM/local.cf" \
@@ -555,13 +586,18 @@ PYEOF
   [[ $live_rc -ne 0 ]]
   grep -q 'requires a well-formed SPAM_TEST_RECIPIENT' <<<"$live_out"
   live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=alice@example.com 2>&1)" || live_rc=$?
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=example.com SPAM_TEST_RECIPIENT=alice@example.com 2>&1)" || live_rc=$?
   [[ $live_rc -ne 0 ]]
   grep -q "localpart must be exactly 'spamtest'" <<<"$live_out"
   live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=notspamtest@example.com 2>&1)" || live_rc=$?
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=example.com SPAM_TEST_RECIPIENT=notspamtest@example.com 2>&1)" || live_rc=$?
   [[ $live_rc -ne 0 ]]
   grep -q "localpart must be exactly 'spamtest'" <<<"$live_out"
+  # No allowlist at all: even an exact "spamtest" localpart is refused.
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=spamtest@missing.org 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'explicit allowlist required' <<<"$live_out"
   live_rc=0
   live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=example.com SPAM_TEST_RECIPIENT=spamtest@missing.org 2>&1)" || live_rc=$?
   [[ $live_rc -ne 0 ]]
@@ -569,12 +605,12 @@ PYEOF
   # No legacy fallback: vmail/spamtest/Maildir exists in the fixture, but
   # without the domain-qualified Maildir the recipient is still refused.
   live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=spamtest@missing.org 2>&1)" || live_rc=$?
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=missing.org SPAM_TEST_RECIPIENT=spamtest@missing.org 2>&1)" || live_rc=$?
   [[ $live_rc -ne 0 ]]
   grep -q 'does not exist (refusing to create it' <<<"$live_out"
   # Symlinked Maildir escaping strict containment is refused.
   live_rc=0
-  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_RECIPIENT=spamtest@evil.org 2>&1)" || live_rc=$?
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 SPAM_TEST_ALLOWED_DOMAIN=evil.org SPAM_TEST_RECIPIENT=spamtest@evil.org 2>&1)" || live_rc=$?
   [[ $live_rc -ne 0 ]]
   grep -q 'outside strict containment' <<<"$live_out"
   # Exact allowlist path: the guard accepts the allowlisted recipient
@@ -621,6 +657,7 @@ PYEOF
   smtp_port="$(cat "$fixture/smtp.port")"
   live_rc=0
   live_out="$(run_live_fixture SPAM_TEST_E2E=1 \
+    SPAM_TEST_ALLOWED_RECIPIENT=spamtest@example.com \
     SPAM_TEST_RECIPIENT=spamtest@example.com \
     SPAM_TEST_SMTP_PORT="$smtp_port" 2>&1)" || live_rc=$?
   kill "$smtp_pid" 2>/dev/null || true
@@ -664,6 +701,7 @@ PYEOF
   smtp_port2="$(cat "$fixture/smtp2.port")"
   live_rc=0
   live_out="$(run_live_fixture SPAM_TEST_E2E=1 \
+    SPAM_TEST_ALLOWED_RECIPIENT=spamtest@example.com \
     SPAM_TEST_RECIPIENT=spamtest@example.com \
     SPAM_TEST_SMTP_PORT="$smtp_port2" \
     LIVE_STUB_RM_FAIL=1 2>&1)" || live_rc=$?
@@ -724,6 +762,73 @@ PYEOF
   [[ $live_rc -ne 0 ]]
   grep -q 'refusing isolated Bayes test before any learning: Redis Bayes backend' <<<"$live_out"
   assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+
+  # Lint gate: a failed spamassassin --lint must block the isolated
+  # test before any learning.
+  sed -i '/^bayes_store_module/d' "$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 LIVE_STUB_LINT_FAIL=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'spamassassin --lint has not succeeded' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+
+  # Unreadable effective configuration: fail closed, never assume DBM.
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 LIVE_STUB_CONFIG_UNREADABLE=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'could not read the effective Bayes configuration' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+
+  # Conflicting configuration: two distinct bayes_store_module values
+  # are ambiguous and must refuse, not silently pick the first.
+  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::DBM\n' \
+    >>"$fixture/etc-spamassassin/local.cf"
+  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::SQL\n' \
+    >>"$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'conflicting bayes_store_module values' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  sed -i '/^bayes_store_module/d' "$fixture/etc-spamassassin/local.cf"
+
+  # Cleanup verification failure (isolated): the verification command
+  # itself fails with a docker-style error; that must not be treated as
+  # confirmed absence.
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 LIVE_STUB_VERIFY_FAIL=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'could not verify removal' <<<"$live_out"
+  assert_sentinels_intact
+
+  # Cleanup verification failure (end-to-end): the verification grep
+  # errors (exit 2); that must not be treated as verified removal.
+  python3 "$fixture/fixture_smtp.py" \
+    "$fixture/vmail/example.com/spamtest/Maildir" "$fixture/smtp3.port" &
+  smtp_pid=$!
+  for _ in {1..50}; do
+    [[ -s "$fixture/smtp3.port" ]] && break
+    sleep 0.1
+  done
+  smtp_port3="$(cat "$fixture/smtp3.port")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 \
+    SPAM_TEST_ALLOWED_RECIPIENT=spamtest@example.com \
+    SPAM_TEST_RECIPIENT=spamtest@example.com \
+    SPAM_TEST_SMTP_PORT="$smtp_port3" \
+    LIVE_STUB_GREP_FAIL=1 2>&1)" || live_rc=$?
+  kill "$smtp_pid" 2>/dev/null || true
+  wait "$smtp_pid" 2>/dev/null || true
+  smtp_pid=""
+  [[ $live_rc -ne 0 ]]
+  grep -q 'could not verify removal: Maildir inspection failed' <<<"$live_out"
   assert_sentinels_intact
 
   # Validate YAML, rendered templates, and the final delivery path. The workflow
@@ -838,6 +943,17 @@ assert 'outside strict containment' in script
 # and a hard-coded fallback must not be treated as proof of ownership.
 assert 'informational only' in script
 assert 'refusing to assume a fallback UID' in script
+# Fail-closed backend detection: no masked pipeline reads, conflicts
+# and unreadable config refuse, and a failed lint gates isolated writes.
+assert 'bayes_configured_modules' in script
+assert 'conflicting bayes_store_module values' in script
+assert 'could not read the effective Bayes configuration' in script
+assert 'SPAM_LINT_OK' in script
+assert 'spamassassin --lint has not succeeded' in script
+# Cleanup verification must distinguish absence from inspection errors.
+assert 'could not verify removal' in script
+assert 'could not verify removal: Maildir inspection failed' in script
+assert 'explicit allowlist required' in script
 print('YAML, template, Bayes, and delivery-path checks passed')
 PY
 
@@ -851,6 +967,9 @@ PY
 live_failures=0
 live_passes=0
 ISOLATED_TEST_DIR=""
+# Set to 1 only when spamassassin --lint succeeds in this run; the
+# isolated Bayes test refuses to proceed without it.
+SPAM_LINT_OK=0
 
 pass() { printf 'PASS: %s\n' "$*"; live_passes=$((live_passes + 1)); }
 fail() { printf 'FAIL: %s\n' "$*" >&2; live_failures=$((live_failures + 1)); }
@@ -886,26 +1005,35 @@ dump_magic_counter() {
     'index($0, "non-token data: " lab) && $NF == lab {print $3; exit}'
 }
 
-# Print the *effective* configured Bayes store module as seen inside the
-# container (all of /etc/spamassassin/*.cf and *.pre, which is exactly
-# what spamd/sa-learn load), or nothing when no module is configured
-# (SpamAssassin's default DBM backend). Container configuration is
-# authoritative; the host mount source is only cross-checked by callers.
-# Returns nonzero when the effective value cannot be determined.
-bayes_configured_module() {
-  sa_exec sh -c 'grep -h "^[[:space:]]*bayes_store_module" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null | sed "s/^[^[:space:]#]*[[:space:]][[:space:]]*\([^[:space:]#]*\).*/\1/" | head -1'
+# Collect every bayes_store_module value from the container's effective
+# SpamAssassin configuration (all /etc/spamassassin/*.cf and *.pre --
+# the files spamd/sa-learn actually load -- plus the debian-spamd
+# user_prefs, which is loaded last and can override). One value per
+# line, unsorted, duplicates preserved so callers can detect conflicts.
+#
+# Exit status is meaningful and must not be masked by pipelines:
+#   0 = configuration fully read (zero lines = no override, i.e. the
+#       SpamAssassin default DBM backend)
+#   nonzero = configuration could not be fully read (unreadable file,
+#       docker exec failure, ...) -> caller must fail closed.
+# awk is used instead of grep|sed|head so a read error on any file is
+# fatal to the command rather than hidden by downstream pipeline stages.
+bayes_configured_modules() {
+  sa_exec sh -c 'awk "/^[[:space:]]*bayes_store_module[[:space:]]+/ {print \$2}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_store_module[[:space:]]+/ {print \$2}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
-# True when SQL DSN settings are present in the container configuration
-# (defence in depth: an SQL backend writes via bayes_sql_dsn, which
-# --dbpath does not override).
+# Print SET when a bayes_sql_dsn directive is present in the container
+# configuration, nothing when successfully read and absent. Nonzero
+# exit = configuration could not be fully read (undeterminable).
 bayes_has_sql_dsn() {
-  sa_exec sh -c 'grep -q "^[[:space:]]*bayes_sql_dsn" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null'
+  sa_exec sh -c 'awk "/^[[:space:]]*bayes_sql_dsn[[:space:]]+/ {print \"SET\"; exit}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_sql_dsn[[:space:]]+/ {print \"SET\"; exit}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
-# True when Redis Bayes settings are present in the container config.
+# Print SET when Redis Bayes settings are present in the container
+# configuration, nothing when successfully read and absent. Nonzero
+# exit = configuration could not be fully read (undeterminable).
 bayes_has_redis_config() {
-  sa_exec sh -c 'grep -q "^[[:space:]]*bayes_redis" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null'
+  sa_exec sh -c 'awk "/^[[:space:]]*bayes_redis/ {print \"SET\"; exit}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_redis/ {print \"SET\"; exit}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
 # Host-side configured module (mount source of /etc/spamassassin), used
@@ -913,21 +1041,47 @@ bayes_has_redis_config() {
 bayes_host_module() {
   if [[ -r "$SPAM_ETC_HOST_DIR/local.cf" ]]; then
     sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' \
-      "$SPAM_ETC_HOST_DIR/local.cf" | head -1
+      "$SPAM_ETC_HOST_DIR/local.cf"
   fi
 }
 
-# Effective backend for read-only production checks: container value when
-# determinable, otherwise the host mount source, otherwise empty
-# (SpamAssassin default DBM). Callers must not assume DBM files exist
-# for non-DBM backends.
+# Effective backend for read-only production checks. Prints:
+#   <module>            single distinct configured value
+#   (empty)             successfully read, no override (default DBM)
+#   __conflicting__     multiple distinct values configured
+#   __undeterminable__  configuration could not be fully read
+# Callers must fail closed on the sentinel values instead of assuming
+# DBM files.
 bayes_backend_module() {
-  local module=""
-  module="$(bayes_configured_module 2>/dev/null || true)"
-  if [[ -z "$module" ]]; then
-    module="$(bayes_host_module || true)"
+  local modules_out="" distinct_count=""
+  if modules_out="$(bayes_configured_modules 2>/dev/null)"; then
+    distinct_count="$(printf '%s\n' "$modules_out" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
+    if [[ "$distinct_count" -gt 1 ]]; then
+      printf '__conflicting__'
+    elif [[ "$distinct_count" -eq 1 ]]; then
+      printf '%s\n' "$modules_out" | grep -v '^$' | head -1
+    else
+      printf ''
+    fi
+    return 0
   fi
-  printf '%s' "$module"
+  # Container configuration undeterminable: fall back to the host mount
+  # source only when it exists and is readable; a sed read failure here
+  # is also undeterminable, never silently empty.
+  local host_cf="$SPAM_ETC_HOST_DIR/local.cf" host_modules=""
+  if [[ -r "$host_cf" ]] \
+    && host_modules="$(sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$host_cf")"; then
+    distinct_count="$(printf '%s\n' "$host_modules" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
+    if [[ "$distinct_count" -gt 1 ]]; then
+      printf '__conflicting__'
+    elif [[ "$distinct_count" -eq 1 ]]; then
+      printf '%s\n' "$host_modules" | grep -v '^$' | head -1
+    else
+      printf ''
+    fi
+    return 0
+  fi
+  printf '__undeterminable__'
 }
 
 # Remove ONLY this run's end-to-end test deliveries: regular, non-symlink
@@ -961,10 +1115,13 @@ e2e_cleanup() {
   # Verify removal before reporting success. Any token file still present
   # (including a skipped symlink) is a cleanup failure: record it, retain
   # E2E_TEST_* state so the EXIT trap retries, and return nonzero.
-  local remaining=""
-  remaining="$(grep -rl --fixed-strings -- "$tok" \
-    "$md/new" "$md/cur" "$md/.Spam/new" "$md/.Spam/cur" 2>/dev/null || true)"
-  if [[ -n "$remaining" ]]; then
+  local remaining="" grep_rc=0
+  remaining="$(grep -r --fixed-strings -l -- "$tok" \
+    "$md/new" "$md/cur" "$md/.Spam/new" "$md/.Spam/cur" 2>/dev/null)" || grep_rc=$?
+  if [[ "$grep_rc" -gt 1 ]]; then
+    fail "end-to-end cleanup could not verify removal: Maildir inspection failed (grep exit $grep_rc; state retained for EXIT-trap retry)"
+    rc=1
+  elif [[ "$grep_rc" -eq 0 && -n "$remaining" ]]; then
     fail "end-to-end cleanup left test message file(s) behind in $md_real: $remaining"
     rc=1
   fi
@@ -1146,6 +1303,7 @@ check_container_posture() {
   local lint_out
   if lint_out="$(sa_exec spamassassin --lint 2>&1)"; then
     pass "spamassassin --lint succeeds in the container"
+    SPAM_LINT_OK=1
   else
     fail "spamassassin --lint failed in the container: $lint_out"
   fi
@@ -1241,6 +1399,9 @@ check_bayes_mount() {
   local backend=""
   backend="$(bayes_backend_module || true)"
   case "$backend" in
+    __conflicting__*|__undeterminable__*)
+      fail "cannot determine the effective Bayes backend ($backend); refusing to assume DBM file assertions"
+      ;;
     *BDB*)
       info "configured Bayes backend '$backend' is Berkeley DB based; checking BDB files instead of bayes_toks/bayes_seen"
       local bdb_file
@@ -1362,8 +1523,21 @@ isolated_cleanup() {
     fail "isolated Bayes cleanup failed for $d: $rm_out (state retained for EXIT-trap retry)"
     return 1
   fi
-  if docker exec --user debian-spamd "$SPAM_CONTAINER" test -e "$d" >/dev/null 2>&1; then
+  # Verify removal. A bare nonzero from "test -e" is NOT proof of
+  # absence: docker/exec failures also exit nonzero. First prove the
+  # exec path itself works, then require test's clean exit 1 with no
+  # output (confirmed absent); anything else is a verification error.
+  if ! docker exec --user debian-spamd "$SPAM_CONTAINER" true >/dev/null 2>&1; then
+    fail "isolated Bayes cleanup could not verify removal of $d (docker exec itself failed; state retained for EXIT-trap retry)"
+    return 1
+  fi
+  local verify_out="" verify_rc=0
+  verify_out="$(docker exec --user debian-spamd "$SPAM_CONTAINER" test -e "$d" 2>&1)" || verify_rc=$?
+  if [[ "$verify_rc" -eq 0 ]]; then
     fail "isolated Bayes cleanup left $d behind (state retained for EXIT-trap retry)"
+    return 1
+  elif [[ "$verify_rc" -ne 1 || -n "$verify_out" ]]; then
+    fail "isolated Bayes cleanup could not verify removal of $d (verification exit $verify_rc: $verify_out; state retained for EXIT-trap retry)"
     return 1
   fi
   pass "removed isolated Bayes test directory $d (verified)"
@@ -1380,35 +1554,63 @@ check_bayes_isolated() {
     fail "SPAM_TEST_BAYES=1 but docker CLI not found"
     return 0
   fi
+  # A failed lint means the effective configuration is broken; the
+  # isolated test must not proceed to any write on top of it.
+  if [[ "${SPAM_LINT_OK:-0}" != "1" ]]; then
+    fail "refusing isolated Bayes test: spamassassin --lint has not succeeded in this run (broken effective configuration must not reach learning)"
+    return 0
+  fi
   # Fail closed on the effective backend BEFORE any write (including
   # mkdir): in SpamAssassin 4.0.3, --dbpath only overrides bayes_path.
   # SQL backends use bayes_sql_dsn and Redis uses its own connection
   # settings, so "isolated" learning against them would write to the
   # production database despite the pathname guard. BDB is refused too
-  # (vars.db/tokens.db/atime.db/seen.db, not DBM files). Only the
-  # default/explicit DBM backend is safely isolated by --dbpath.
-  local backend="" refusal=""
-  backend="$(bayes_configured_module 2>/dev/null)" || backend="__undeterminable__"
-  if [[ "$backend" == "__undeterminable__" ]]; then
-    refusal="could not determine the effective Bayes backend from the container configuration"
-  elif bayes_has_sql_dsn; then
-    refusal="bayes_sql_dsn is configured (SQL backend would ignore --dbpath isolation)"
-  elif bayes_has_redis_config; then
-    refusal="Redis Bayes settings are configured (Redis would ignore --dbpath isolation)"
+  # (vars.db/tokens.db/atime.db/seen.db, not DBM files). Only a
+  # successfully read configuration with no override, or a single
+  # explicit DBM module value, is safely isolated by --dbpath.
+  # Unreadable or conflicting configuration refuses here.
+  local modules_out="" backend="" refusal=""
+  if ! modules_out="$(bayes_configured_modules)"; then
+    refusal="could not read the effective Bayes configuration from the container"
   else
-    case "$backend" in
-      ""|*BayesStore::DBM*) ;;
-      *BDB*) refusal="BDB Bayes backend '$backend' is not supported for the isolated test (uses vars.db/tokens.db/atime.db/seen.db, not DBM files)" ;;
-      *SQL*|*MySQL*|*PgSQL*|*SQLite*) refusal="SQL Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
-      *Redis*) refusal="Redis Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
-      *) refusal="unsupported Bayes backend '$backend' (only the default DBM backend is safely isolated by --dbpath)" ;;
-    esac
+    local distinct_count=""
+    distinct_count="$(printf '%s\n' "$modules_out" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
+    if [[ "$distinct_count" -gt 1 ]]; then
+      refusal="conflicting bayes_store_module values in effective configuration: $(printf '%s' "$modules_out" | tr '\n' ' ')"
+    else
+      backend="$(printf '%s\n' "$modules_out" | grep -v '^$' | head -1 || true)"
+      local dsn_out=""
+      if ! dsn_out="$(bayes_has_sql_dsn)"; then
+        refusal="could not read bayes_sql_dsn from the container configuration"
+      elif [[ "$dsn_out" == SET* ]]; then
+        refusal="bayes_sql_dsn is configured (SQL backend would ignore --dbpath isolation)"
+      else
+        local redis_out=""
+        if ! redis_out="$(bayes_has_redis_config)"; then
+          refusal="could not read Redis Bayes settings from the container configuration"
+        elif [[ "$redis_out" == SET* ]]; then
+          refusal="Redis Bayes settings are configured (Redis would ignore --dbpath isolation)"
+        else
+          case "$backend" in
+            ""|*BayesStore::DBM*) ;;
+            *BDB*) refusal="BDB Bayes backend '$backend' is not supported for the isolated test (uses vars.db/tokens.db/atime.db/seen.db, not DBM files)" ;;
+            *SQL*|*MySQL*|*PgSQL*|*SQLite*) refusal="SQL Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
+            *Redis*) refusal="Redis Bayes backend '$backend' would ignore --dbpath and write to the production database" ;;
+            *) refusal="unsupported Bayes backend '$backend' (only the default DBM backend is safely isolated by --dbpath)" ;;
+          esac
+        fi
+      fi
+    fi
   fi
   if [[ -z "$refusal" ]]; then
-    local host_module=""
-    host_module="$(bayes_host_module || true)"
-    if [[ -n "$host_module" && "$host_module" != "$backend" ]]; then
-      refusal="host and container bayes_store_module disagree (host='$host_module' container='$backend')"
+    local host_cf="$SPAM_ETC_HOST_DIR/local.cf" host_module=""
+    if [[ -e "$host_cf" && ! -r "$host_cf" ]]; then
+      refusal="host Bayes configuration $host_cf exists but is not readable"
+    else
+      host_module="$(bayes_host_module || true)"
+      if [[ -n "$host_module" && "$host_module" != "$backend" ]]; then
+        refusal="host and container bayes_store_module disagree (host='$host_module' container='$backend')"
+      fi
     fi
   fi
   if [[ -n "$refusal" ]]; then
@@ -1572,14 +1774,14 @@ check_e2e_delivery() {
   domain_lc="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')"
   recipient_lc="$localpart_lc@$domain_lc"
 
-  # Dedicated-recipient guard (strict): either the recipient is exactly
-  # the operator-allowlisted SPAM_TEST_ALLOWED_RECIPIENT, or its
-  # localpart is exactly "spamtest" (lookalikes such as
-  # "notspamtest" or "spamtest2" are refused). When
-  # SPAM_TEST_ALLOWED_DOMAIN is set, the domain must match it exactly;
-  # an allowlisted recipient also binds the domain. This is an explicit
-  # confirmation that the mailbox is a dedicated test mailbox, not a
-  # real user's.
+  # Dedicated-recipient guard (strict, explicit confirmation required):
+  # an operator allowlist is mandatory -- either the recipient must
+  # exactly match SPAM_TEST_ALLOWED_RECIPIENT, or the localpart must be
+  # exactly "spamtest" AND the domain must exactly match
+  # SPAM_TEST_ALLOWED_DOMAIN. "spamtest@<any-domain>" without an
+  # allowlist is refused, as are lookalikes such as "notspamtest".
+  # This is the operator's explicit confirmation that the mailbox is a
+  # dedicated test mailbox, not a real user's.
   local allowed_recipient_lc=""
   if [[ -n "${SPAM_TEST_ALLOWED_RECIPIENT:-}" ]]; then
     allowed_recipient_lc="$(printf '%s' "$SPAM_TEST_ALLOWED_RECIPIENT" | tr '[:upper:]' '[:lower:]')"
@@ -1589,8 +1791,13 @@ check_e2e_delivery() {
       fail "refusing end-to-end test for '$recipient': recipient is not the allowlisted SPAM_TEST_ALLOWED_RECIPIENT ($SPAM_TEST_ALLOWED_RECIPIENT)"
       return 0
     fi
-  elif [[ "$localpart_lc" != "spamtest" ]]; then
-    fail "refusing end-to-end test for '$recipient': localpart must be exactly 'spamtest' (or set SPAM_TEST_ALLOWED_RECIPIENT to an exact allowlisted dedicated test recipient)"
+  elif [[ -n "${SPAM_TEST_ALLOWED_DOMAIN:-}" ]]; then
+    if [[ "$localpart_lc" != "spamtest" ]]; then
+      fail "refusing end-to-end test for '$recipient': localpart must be exactly 'spamtest'"
+      return 0
+    fi
+  else
+    fail "refusing end-to-end test for '$recipient': explicit allowlist required — set SPAM_TEST_ALLOWED_RECIPIENT to the exact dedicated test recipient, or set SPAM_TEST_ALLOWED_DOMAIN with localpart exactly 'spamtest'"
     return 0
   fi
   if [[ -n "${SPAM_TEST_ALLOWED_DOMAIN:-}" ]]; then
