@@ -210,6 +210,7 @@ use_bayes 1
 bayes_path /var/lib/spamassassin/.spamassassin/bayes
 bayes_auto_learn 0
 EOF
+  printf '# fixture .pre (comment only)\n' >"$fixture/etc-spamassassin/50-user_prefs.pre"
   printf 'OPTIONS="-D --max-children 5"\n' >"$fixture/default/spamassassin"
   printf 'stub-toks\n' >"$fixture/bayes/.spamassassin/bayes_toks"
   printf 'stub-seen\n' >"$fixture/bayes/.spamassassin/bayes_seen"
@@ -251,15 +252,59 @@ EOF
   # Delivery polling uses "grep -rl --fixed-strings" and is unaffected.
   cat >"$fixture/bin/grep" <<'EOF'
 #!/bin/bash
+# Targeted failure/swap injection for e2e cleanup greps only.
+# Verification grep (grep -r --fixed-strings -l -- <token> ...) can be
+# made to error with LIVE_STUB_GREP_FAIL=1. The cleanup enumeration grep
+# (grep -rl --fixed-strings -- <bare-token> ...) can be made to swap the
+# top-level Maildir for a symlink with LIVE_STUB_SWAP_MAILDIR=1, planting
+# a token file in the outside target first; delivery polls use
+# <token>-ham/<token>-spam and never trigger the swap.
 if [[ "${LIVE_STUB_GREP_FAIL:-0}" == "1" ]]; then
   case " $* " in
     *" -r --fixed-strings -l "*)
       echo "stub grep: simulated verification error" >&2; exit 2 ;;
   esac
 fi
+if [[ "${LIVE_STUB_SWAP_MAILDIR:-0}" == "1" && -n "${LIVE_FIXTURE_ROOT:-}" ]]; then
+  case " $* " in
+    *" -rl --fixed-strings "*)
+      swap_token="" prev_arg=""
+      for arg in "$@"; do
+        if [[ "$prev_arg" == "--" ]]; then swap_token="$arg"; break; fi
+        prev_arg="$arg"
+      done
+      if [[ "$swap_token" =~ ^spam-pipeline-test-[0-9]+-[0-9]+$ ]]; then
+        swap_maildir="$LIVE_FIXTURE_ROOT/vmail/example.com/spamtest/Maildir"
+        swap_target="$LIVE_FIXTURE_ROOT/outside-swap"
+        if [[ -d "$swap_maildir" && ! -L "$swap_maildir" && ! -e "$swap_maildir.pre-swap" ]]; then
+          mkdir -p "$swap_target/new" "$swap_target/cur" "$swap_target/.Spam/new" "$swap_target/.Spam/cur"
+          printf '%s\n' "$swap_token" >"$swap_target/cur/planted-token-file"
+          mv "$swap_maildir" "$swap_maildir.pre-swap"
+          ln -s "$swap_target" "$swap_maildir"
+        fi
+      fi ;;
+  esac
+fi
 exec /usr/bin/grep "$@"
 EOF
   chmod +x "$fixture/bin/grep"
+  # python3 removal-failure stub (fixture PATH only): e2e cleanup deletes
+  # via a dirfd-based python helper (marker: e2e-remove-contained); fail
+  # only that helper when LIVE_STUB_RM_FAIL=1 and delegate every other
+  # python3 invocation (realpath resolution, SMTP submission) unchanged.
+  cat >"$fixture/bin/python3" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == "-" && "${LIVE_STUB_RM_FAIL:-0}" == "1" ]]; then
+  stub_input="$(cat)"
+  case "$stub_input" in
+    *e2e-remove-contained*)
+      echo "stub python3: simulated removal failure" >&2; exit 1 ;;
+  esac
+  printf '%s' "$stub_input" | exec /usr/bin/python3 "$@"
+fi
+exec /usr/bin/python3 "$@"
+EOF
+  chmod +x "$fixture/bin/python3"
 
   cat >"$fixture/bin/docker" <<'EOF'
 #!/bin/bash
@@ -401,24 +446,17 @@ case "$cmd" in
         [[ "${1:-}" == "-c" ]] && shift
         script="${1:-}"
         case "$script" in
-          *bayes_sql_dsn*)
+          *bayes_sql_dsn*|*bayes_redis*|*bayes_store_module*)
             if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
               echo "stub: simulated config read error" >&2; exit 2
             fi
-            if grep -q '^bayes_sql_dsn' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null; then echo SET; fi
-            exit 0 ;;
-          *bayes_redis*)
-            if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
-              echo "stub: simulated config read error" >&2; exit 2
-            fi
-            if grep -qi '^bayes_redis' "$LIVE_FIXTURE_ETC_SPAM/local.cf" 2>/dev/null; then echo SET; fi
-            exit 0 ;;
-          *bayes_store_module*)
-            if [[ "${LIVE_STUB_CONFIG_UNREADABLE:-0}" == "1" ]]; then
-              echo "stub: simulated config read error" >&2; exit 2
-            fi
-            sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' \
-              "$LIVE_FIXTURE_ETC_SPAM/local.cf" ;;
+            # Execute the helper's own sh -c script faithfully against
+            # the fixture filesystem (path-mapped), so case-insensitive
+            # key matching and user_prefs permission handling run for
+            # real instead of a lowercase-only stub simulation.
+            mapped="${script//\/etc\/spamassassin/$LIVE_FIXTURE_ETC_SPAM}"
+            mapped="${mapped//\/var\/lib\/spamassassin\/.spamassassin\/user_prefs/$LIVE_FIXTURE_BAYES/.spamassassin/user_prefs}"
+            exec sh -c "$mapped" ;;
           *bayes_path*)
             grep -q 'bayes_path /var/lib/spamassassin/.spamassassin/bayes' \
               "$LIVE_FIXTURE_ETC_SPAM/local.cf" \
@@ -799,6 +837,153 @@ PYEOF
   assert_sentinels_intact
   sed -i '/^bayes_store_module/d' "$fixture/etc-spamassassin/local.cf"
 
+  # Round-4 backend-detection regressions: case-insensitive keys,
+  # unreadable user_prefs permissions, no host fallback for the
+  # authoritative backend, and host cross-check read failures must
+  # all refuse before mkdir/learning/sync.
+  cp "$fixture/etc-spamassassin/local.cf" "$fixture/etc-spamassassin/local.cf.round4base"
+  restore_fixture_etc() {
+    cp "$fixture/etc-spamassassin/local.cf.round4base" "$fixture/etc-spamassassin/local.cf"
+  }
+
+  # F1: uppercase SQL module must refuse before any learning.
+  printf 'BAYES_STORE_MODULE Mail::SpamAssassin::BayesStore::SQL\n' \
+    >>"$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'refusing isolated Bayes test before any learning: SQL Bayes backend' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  restore_fixture_etc
+
+  # F1: mixed-case bayes_sql_dsn must refuse (SQL backend hidden behind
+  # an otherwise default-DBM module configuration).
+  printf 'Bayes_SQL_Dsn dbi:SQLite:dbname=fixture\n' \
+    >>"$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'bayes_sql_dsn is configured' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  restore_fixture_etc
+
+  # F1: uppercase Redis setting must refuse.
+  printf 'BAYES_REDIS_HOST 127.0.0.1\n' >>"$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'Redis Bayes settings are configured' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  restore_fixture_etc
+
+  # F2: real permission fixture (runs as the CI user, no root and no
+  # docker-level simulation): an existing user_prefs that the runtime
+  # user cannot read must be undeterminable, never silently skipped.
+  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::SQL\nbayes_sql_dsn dbi:SQLite:dbname=fixture\n' \
+    >"$fixture/bayes/.spamassassin/user_prefs"
+  chmod 000 "$fixture/bayes/.spamassassin/user_prefs"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'could not read the effective Bayes configuration' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  # Readable control: the same user_prefs is now detected (DSN refusal).
+  chmod 644 "$fixture/bayes/.spamassassin/user_prefs"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'bayes_sql_dsn is configured' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  rm -f "$fixture/bayes/.spamassassin/user_prefs"
+
+  # F3: container config unreadable (docker-level) plus a readable host
+  # DBM local.cf must fail closed as undeterminable in the read-only
+  # production check -- no DBM file assertions -- and the isolated
+  # opt-in must refuse.
+  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::DBM\n' \
+    >>"$fixture/etc-spamassassin/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 LIVE_STUB_CONFIG_UNREADABLE=1 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'cannot determine the effective Bayes backend (__undeterminable__)' <<<"$live_out"
+  grep -q 'could not read the effective Bayes configuration' <<<"$live_out"
+  if grep -q 'production Bayes database file bayes_toks exists' <<<"$live_out"; then
+    echo "undeterminable backend produced DBM file assertions" >&2
+    exit 1
+  fi
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  restore_fixture_etc
+
+  # F1(host): uppercase host-only BDB against the container default
+  # must be caught by the cross-check (host parser is case-insensitive
+  # and tolerates the value the old anchored sed missed).
+  mkdir -p "$fixture/host-etc-bdb"
+  printf 'BAYES_STORE_MODULE Mail::SpamAssassin::BayesStore::BDB\n' \
+    >"$fixture/host-etc-bdb/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 SPAM_ETC_HOST_DIR="$fixture/host-etc-bdb" 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'host and container bayes_store_module disagree' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  rm -rf "$fixture/host-etc-bdb"
+
+  # F4: host local.cf exists as a directory (non-regular) must refuse,
+  # never be masked into an empty cross-check module.
+  mkdir -p "$fixture/host-etc-dir/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 SPAM_ETC_HOST_DIR="$fixture/host-etc-dir" 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'host Bayes configuration' <<<"$live_out"
+  grep -q 'exists but could not be read' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  rm -rf "$fixture/host-etc-dir"
+
+  # F4: host local.cf exists but is permission-unreadable must refuse.
+  mkdir -p "$fixture/host-etc-unreadable"
+  printf 'bayes_store_module Mail::SpamAssassin::BayesStore::DBM\n' \
+    >"$fixture/host-etc-unreadable/local.cf"
+  chmod 000 "$fixture/host-etc-unreadable/local.cf"
+  calls_before="$(wc -l <"$fixture/stubstate/calls.log")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 SPAM_ETC_HOST_DIR="$fixture/host-etc-unreadable" 2>&1)" || live_rc=$?
+  [[ $live_rc -ne 0 ]]
+  grep -q 'exists but could not be read' <<<"$live_out"
+  assert_no_learn_calls "$calls_before"
+  assert_sentinels_intact
+  chmod 644 "$fixture/host-etc-unreadable/local.cf"
+  rm -rf "$fixture/host-etc-unreadable"
+
+  # F4 explicit missing-host case: no host local.cf remains supported;
+  # the fully-read container configuration alone authorizes the test.
+  mkdir -p "$fixture/host-etc-missing"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_BAYES=1 SPAM_ETC_HOST_DIR="$fixture/host-etc-missing" 2>&1)" || live_rc=$?
+  if [[ $live_rc -ne 0 ]]; then
+    echo "missing-host-local.cf isolated run failed:" >&2
+    printf '%s\n' "$live_out" >&2
+    exit 1
+  fi
+  grep -Eq 'isolated Bayes counters after learning: nspam=[0-9]+ nham=[0-9]+ ntokens=[0-9]+' <<<"$live_out"
+  grep -q 'no host local.cf' <<<"$live_out"
+  assert_sentinels_intact
+  rm -rf "$fixture/host-etc-missing"
+
   # Cleanup verification failure (isolated): the verification command
   # itself fails with a docker-style error; that must not be treated as
   # confirmed absence.
@@ -829,6 +1014,43 @@ PYEOF
   smtp_pid=""
   [[ $live_rc -ne 0 ]]
   grep -q 'could not verify removal: Maildir inspection failed' <<<"$live_out"
+  assert_sentinels_intact
+
+  # Cleanup symlink-swap regression: the grep stub swaps the top-level
+  # Maildir for a symlink at cleanup-enumeration time and plants a token
+  # file in the outside target. Cleanup must refuse with state retained:
+  # the outside file and the real deliveries must remain intact and the
+  # run must fail (previously the outside file was deleted and removal
+  # was falsely reported verified).
+  python3 "$fixture/fixture_smtp.py" \
+    "$fixture/vmail/example.com/spamtest/Maildir" "$fixture/smtp4.port" &
+  smtp_pid=$!
+  for _ in {1..50}; do
+    [[ -s "$fixture/smtp4.port" ]] && break
+    sleep 0.1
+  done
+  smtp_port4="$(cat "$fixture/smtp4.port")"
+  live_rc=0
+  live_out="$(run_live_fixture SPAM_TEST_E2E=1 \
+    SPAM_TEST_ALLOWED_RECIPIENT=spamtest@example.com \
+    SPAM_TEST_RECIPIENT=spamtest@example.com \
+    SPAM_TEST_SMTP_PORT="$smtp_port4" \
+    LIVE_STUB_SWAP_MAILDIR=1 2>&1)" || live_rc=$?
+  kill "$smtp_pid" 2>/dev/null || true
+  wait "$smtp_pid" 2>/dev/null || true
+  smtp_pid=""
+  [[ $live_rc -ne 0 ]]
+  grep -q 'now resolves to' <<<"$live_out"
+  [[ -f "$fixture/outside-swap/cur/planted-token-file" ]]
+  [[ -n "$(grep -rl 'X-Spam-Pipeline-Test: spam-pipeline-test-' \
+      "$fixture/vmail/example.com/spamtest/Maildir.pre-swap" 2>/dev/null)" ]]
+  # Restore the fixture Maildir and clear the swap-test deliveries.
+  rm -f "$fixture/vmail/example.com/spamtest/Maildir"
+  mv "$fixture/vmail/example.com/spamtest/Maildir.pre-swap" \
+    "$fixture/vmail/example.com/spamtest/Maildir"
+  grep -rl 'X-Spam-Pipeline-Test: spam-pipeline-test-' \
+    "$fixture/vmail/example.com/spamtest/Maildir" | xargs -r rm -f
+  rm -rf "$fixture/outside-swap"
   assert_sentinels_intact
 
   # Validate YAML, rendered templates, and the final delivery path. The workflow
@@ -954,6 +1176,13 @@ assert 'spamassassin --lint has not succeeded' in script
 assert 'could not verify removal' in script
 assert 'could not verify removal: Maildir inspection failed' in script
 assert 'explicit allowlist required' in script
+assert 'tolower($1)' in script, 'case-insensitive directive matching missing'
+assert 'E2E_TEST_MAILDIR_REAL' in script, 'canonical validated Maildir path missing'
+assert 'e2e-remove-contained' in script, 'dirfd-based contained deletion missing'
+assert 'O_NOFOLLOW' in script
+assert 'now resolves to' in script, 'Maildir symlink-swap refusal missing'
+assert ('fall' + ' back to the host mount') not in script, 'host fallback for authoritative backend must be removed'
+assert ('host_module="$(bayes_host_module ||' + ' true)"') not in script, 'host read errors must not be masked'
 print('YAML, template, Bayes, and delivery-path checks passed')
 PY
 
@@ -1006,43 +1235,60 @@ dump_magic_counter() {
 }
 
 # Collect every bayes_store_module value from the container's effective
-# SpamAssassin configuration (all /etc/spamassassin/*.cf and *.pre --
-# the files spamd/sa-learn actually load -- plus the debian-spamd
-# user_prefs, which is loaded last and can override). One value per
-# line, unsorted, duplicates preserved so callers can detect conflicts.
+# SpamAssassin configuration (all /etc/spamassassin/*.cf and *.pre -- the
+# files spamd/sa-learn actually load -- plus the debian-spamd user_prefs,
+# which is loaded last and can override). One value per line, unsorted,
+# duplicates preserved so callers can detect conflicts.
 #
-# Exit status is meaningful and must not be masked by pipelines:
+# SpamAssassin configuration keys are case-insensitive, so directives are
+# matched on tolower($1) (mawk-compatible) rather than a lowercase-only
+# pattern. Exit status is meaningful and must not be masked by pipelines:
 #   0 = configuration fully read (zero lines = no override, i.e. the
-#       SpamAssassin default DBM backend)
-#   nonzero = configuration could not be fully read (unreadable file,
-#       docker exec failure, ...) -> caller must fail closed.
+#       SpamAssassin default DBM backend; an absent user_prefs is fine)
+#   nonzero = configuration could not be fully read (docker exec failure,
+#       unreadable/non-regular config file, or an existing user_prefs
+#       that is unreadable or non-regular) -> caller must fail closed.
 # awk is used instead of grep|sed|head so a read error on any file is
 # fatal to the command rather than hidden by downstream pipeline stages.
 bayes_configured_modules() {
-  sa_exec sh -c 'awk "/^[[:space:]]*bayes_store_module[[:space:]]+/ {print \$2}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_store_module[[:space:]]+/ {print \$2}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
+  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1)==\"bayes_store_module\") print \$2 }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1)==\"bayes_store_module\") print \$2 }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
 # Print SET when a bayes_sql_dsn directive is present in the container
-# configuration, nothing when successfully read and absent. Nonzero
-# exit = configuration could not be fully read (undeterminable).
+# configuration (key matched case-insensitively), nothing when
+# successfully read and absent. Nonzero exit = configuration could not
+# be fully read (undeterminable); an existing unreadable user_prefs
+# counts as could-not-be-read, while an absent one is fine.
 bayes_has_sql_dsn() {
-  sa_exec sh -c 'awk "/^[[:space:]]*bayes_sql_dsn[[:space:]]+/ {print \"SET\"; exit}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_sql_dsn[[:space:]]+/ {print \"SET\"; exit}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
+  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1)==\"bayes_sql_dsn\") {print \"SET\"; exit} }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1)==\"bayes_sql_dsn\") {print \"SET\"; exit} }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
 # Print SET when Redis Bayes settings are present in the container
-# configuration, nothing when successfully read and absent. Nonzero
-# exit = configuration could not be fully read (undeterminable).
+# configuration (key matched case-insensitively), nothing when
+# successfully read and absent. Nonzero exit = configuration could not
+# be fully read (undeterminable).
 bayes_has_redis_config() {
-  sa_exec sh -c 'awk "/^[[:space:]]*bayes_redis/ {print \"SET\"; exit}" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -r /var/lib/spamassassin/.spamassassin/user_prefs ]; then awk "/^[[:space:]]*bayes_redis/ {print \"SET\"; exit}" /var/lib/spamassassin/.spamassassin/user_prefs 2>/dev/null; s2=$?; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
+  sa_exec sh -c 'up=/var/lib/spamassassin/.spamassassin/user_prefs; awk "{ if (tolower(\$1) ~ /^bayes_redis/) {print \"SET\"; exit} }" /etc/spamassassin/*.cf /etc/spamassassin/*.pre 2>/dev/null; s1=$?; s2=0; if [ -e "$up" ] || [ -L "$up" ]; then if [ -f "$up" ] && [ -r "$up" ]; then awk "{ if (tolower(\$1) ~ /^bayes_redis/) {print \"SET\"; exit} }" "$up" 2>/dev/null; s2=$?; else s2=2; fi; fi; [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]'
 }
 
 # Host-side configured module (mount source of /etc/spamassassin), used
-# only as a cross-check against the container-effective value.
+# only as a cross-check against the container-effective value. Uses the
+# same case-insensitive key matching as the container helpers. Returns:
+#   0 + value(s)   local.cf exists and was read (empty = no override)
+#   0 + empty      local.cf is absent (explicitly supported separate
+#                  case: the cross-check simply has nothing to compare)
+#   nonzero        local.cf exists but is non-regular/unreadable, or
+#                  the read itself failed. Callers must fail closed --
+#                  never mask this as an empty module.
 bayes_host_module() {
-  if [[ -r "$SPAM_ETC_HOST_DIR/local.cf" ]]; then
-    sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' \
-      "$SPAM_ETC_HOST_DIR/local.cf"
+  local host_cf="$SPAM_ETC_HOST_DIR/local.cf"
+  if [[ ! -e "$host_cf" && ! -L "$host_cf" ]]; then
+    return 0
   fi
+  if [[ ! -f "$host_cf" || ! -r "$host_cf" ]]; then
+    return 2
+  fi
+  awk '{ if (tolower($1) == "bayes_store_module") print $2 }' "$host_cf"
 }
 
 # Effective backend for read-only production checks. Prints:
@@ -1065,22 +1311,12 @@ bayes_backend_module() {
     fi
     return 0
   fi
-  # Container configuration undeterminable: fall back to the host mount
-  # source only when it exists and is readable; a sed read failure here
-  # is also undeterminable, never silently empty.
-  local host_cf="$SPAM_ETC_HOST_DIR/local.cf" host_modules=""
-  if [[ -r "$host_cf" ]] \
-    && host_modules="$(sed -n 's/^bayes_store_module[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$host_cf")"; then
-    distinct_count="$(printf '%s\n' "$host_modules" | grep -v '^$' | sort -u | wc -l | tr -d ' ' || true)"
-    if [[ "$distinct_count" -gt 1 ]]; then
-      printf '__conflicting__'
-    elif [[ "$distinct_count" -eq 1 ]]; then
-      printf '%s\n' "$host_modules" | grep -v '^$' | head -1
-    else
-      printf ''
-    fi
-    return 0
-  fi
+  # Container configuration could not be fully read. The container is
+  # authoritative for backend detection: never substitute the host
+  # mount source, and never present an undeterminable backend as the
+  # default DBM. A host-side value is informational only and must not
+  # be used as the effective backend; callers fail closed on the
+  # __undeterminable__ sentinel instead of assuming DBM files.
   printf '__undeterminable__'
 }
 
@@ -1089,46 +1325,153 @@ bayes_backend_module() {
 # that carry this run's unique token. Runs from the EXIT trap as well as
 # explicitly, so an interrupted test still cleans up its own files and
 # never touches real mail (which cannot carry the per-run token).
+#
+# Containment is pinned at validation time to the canonical (realpath)
+# Maildir in E2E_TEST_MAILDIR_REAL. Cleanup revalidates that the Maildir
+# and each of its subdirectories still resolve to exactly those stored
+# locations BEFORE any grep or deletion; a top-level (or subdirectory)
+# symlink swap is refused with state retained. Files are enumerated and
+# verified under the stored real subdirectories only, and deletion uses
+# dirfd-based no-follow opens below the stored root so a swapped path
+# component cannot redirect the unlink outside the validated Maildir.
 E2E_TEST_MAILDIR=""
+E2E_TEST_MAILDIR_REAL=""
 E2E_TEST_TOKEN=""
+
+# Require the test Maildir (path $1) to still resolve to the canonical
+# path stored at validation time ($2), and each expected subdirectory
+# to still resolve to its expected location under it. Any mismatch or
+# missing subdirectory is a cleanup failure: record it and return
+# nonzero so state is retained for the EXIT trap.
+e2e_validate_stored_maildir() {
+  local md="$1" stored="$2" md_now="" sub_name="" sub="" sub_real=""
+  md_now="$(resolve_path "$md")"
+  if [[ "$md_now" != "$stored" ]]; then
+    fail "refusing end-to-end cleanup: test Maildir $md now resolves to $md_now, expected validated $stored (possible symlink swap; state retained for EXIT-trap retry)"
+    return 1
+  fi
+  for sub_name in new cur .Spam/new .Spam/cur; do
+    sub="$stored/$sub_name"
+    if [[ ! -d "$sub" ]]; then
+      fail "end-to-end cleanup could not verify removal: expected Maildir subdirectory missing: $sub (state retained for EXIT-trap retry)"
+      return 1
+    fi
+    sub_real="$(resolve_path "$sub")"
+    if [[ "$sub_real" != "$sub" ]]; then
+      fail "refusing end-to-end cleanup: Maildir subdirectory $sub now resolves to $sub_real, expected $sub (possible symlink swap; state retained for EXIT-trap retry)"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Delete $2 (a relative path below stored root $1) without following
+# symlinks: every component is opened with O_NOFOLLOW relative to a
+# dirfd, the stored root fd must still be the validated directory, and
+# the final component must be a regular file. A swapped component
+# anywhere below the root aborts the deletion instead of unlinking
+# outside the validated Maildir.
+e2e_remove_contained() {
+  python3 - "$1" "$2" <<'PY'
+# e2e-remove-contained: dirfd-based contained deletion (see caller).
+import os
+import stat
+import sys
+
+root, rel = sys.argv[1], sys.argv[2]
+parts = rel.split("/")
+if not parts or any(part in ("", ".", "..") for part in parts):
+    sys.exit(3)
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    if os.readlink("/proc/self/fd/%d" % fd) != root:
+        sys.exit(5)
+    for part in parts[:-1]:
+        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = next_fd
+    info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        sys.exit(4)
+    os.unlink(parts[-1], dir_fd=fd)
+finally:
+    os.close(fd)
+PY
+}
+
 e2e_cleanup() {
   local md="${E2E_TEST_MAILDIR:-}" tok="${E2E_TEST_TOKEN:-}"
   [[ -n "$md" && -n "$tok" ]] || return 0
-  local md_real
-  md_real="$(resolve_path "$md")"
-  local f f_real removed=0 rc=0
-  while IFS= read -r f; do
-    [[ -f "$f" && ! -L "$f" ]] || continue
-    f_real="$(resolve_path "$f")"
-    case "$f_real" in
-      "$md_real"/*)
-        if rm -f -- "$f_real"; then
-          removed=$((removed + 1))
-        else
-          fail "end-to-end cleanup failed to remove test delivery $f_real"
-          rc=1
-        fi ;;
-      *) info "ignoring token match outside test Maildir: $f_real" ;;
-    esac
-  done < <(grep -rl --fixed-strings -- "$tok" \
-    "$md/new" "$md/cur" "$md/.Spam/new" "$md/.Spam/cur" 2>/dev/null || true)
+  local stored="${E2E_TEST_MAILDIR_REAL:-}"
+  if [[ -z "$stored" ]]; then
+    fail "refusing end-to-end cleanup: validated canonical Maildir path (E2E_TEST_MAILDIR_REAL) is not set; state retained for EXIT-trap retry"
+    return 1
+  fi
+  # Revalidate containment BEFORE any grep or deletion. Enumeration and
+  # verification below use only the stored real subdirectories.
+  if ! e2e_validate_stored_maildir "$md" "$stored"; then
+    return 1
+  fi
+  local -a subs=()
+  local sub_name
+  for sub_name in new cur .Spam/new .Spam/cur; do
+    subs+=("$stored/$sub_name")
+  done
+
+  # Enumerate token-bearing files under the stored real subdirectories.
+  # grep exit 1 (no matches) is fine; exit >=2 is an inspection failure
+  # and fails closed with state retained -- never treated as verified.
+  local enum_out="" enum_rc=0
+  enum_out="$(grep -rl --fixed-strings -- "$tok" "${subs[@]}" 2>/dev/null)" || enum_rc=$?
+  if [[ "$enum_rc" -gt 1 ]]; then
+    fail "end-to-end cleanup could not enumerate test deliveries: Maildir inspection failed (grep exit $enum_rc; state retained for EXIT-trap retry)"
+    return 1
+  fi
+
+  local f="" f_real="" rel="" removed=0 rc=0
+  if [[ -n "$enum_out" ]]; then
+    while IFS= read -r f; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      f_real="$(resolve_path "$f")"
+      case "$f_real" in
+        "$stored"/*)
+          rel="${f_real#$stored/}"
+          if e2e_remove_contained "$stored" "$rel"; then
+            removed=$((removed + 1))
+          else
+            fail "end-to-end cleanup failed to remove test delivery $f_real"
+            rc=1
+          fi ;;
+        *)
+          fail "end-to-end cleanup refusing to remove token match outside validated test Maildir: $f_real (expected under $stored; state retained for EXIT-trap retry)"
+          rc=1 ;;
+      esac
+    done <<<"$enum_out"
+  fi
+
+  # Revalidate before verification: a swap during enumeration/deletion
+  # must fail closed, not be grepped through as "verified".
+  if ! e2e_validate_stored_maildir "$md" "$stored"; then
+    return 1
+  fi
+
   # Verify removal before reporting success. Any token file still present
   # (including a skipped symlink) is a cleanup failure: record it, retain
   # E2E_TEST_* state so the EXIT trap retries, and return nonzero.
   local remaining="" grep_rc=0
-  remaining="$(grep -r --fixed-strings -l -- "$tok" \
-    "$md/new" "$md/cur" "$md/.Spam/new" "$md/.Spam/cur" 2>/dev/null)" || grep_rc=$?
+  remaining="$(grep -r --fixed-strings -l -- "$tok" "${subs[@]}" 2>/dev/null)" || grep_rc=$?
   if [[ "$grep_rc" -gt 1 ]]; then
     fail "end-to-end cleanup could not verify removal: Maildir inspection failed (grep exit $grep_rc; state retained for EXIT-trap retry)"
     rc=1
   elif [[ "$grep_rc" -eq 0 && -n "$remaining" ]]; then
-    fail "end-to-end cleanup left test message file(s) behind in $md_real: $remaining"
+    fail "end-to-end cleanup left test message file(s) behind in $stored: $remaining"
     rc=1
   fi
   if [[ "$rc" -eq 0 ]]; then
-    pass "removed $removed delivered test message file(s) from $md_real (verified)"
+    pass "removed $removed delivered test message file(s) from $stored (verified)"
     E2E_TEST_TOKEN=""
     E2E_TEST_MAILDIR=""
+    E2E_TEST_MAILDIR_REAL=""
   fi
   return "$rc"
 }
@@ -1604,13 +1947,21 @@ check_bayes_isolated() {
   fi
   if [[ -z "$refusal" ]]; then
     local host_cf="$SPAM_ETC_HOST_DIR/local.cf" host_module=""
-    if [[ -e "$host_cf" && ! -r "$host_cf" ]]; then
-      refusal="host Bayes configuration $host_cf exists but is not readable"
-    else
-      host_module="$(bayes_host_module || true)"
-      if [[ -n "$host_module" && "$host_module" != "$backend" ]]; then
+    if [[ -e "$host_cf" || -L "$host_cf" ]]; then
+      # Host local.cf exists: it must be readable, and read failures
+      # propagate as a refusal -- never masked into an empty module
+      # (which would silently skip the cross-check).
+      if ! host_module="$(bayes_host_module)"; then
+        refusal="host Bayes configuration $host_cf exists but could not be read"
+      elif [[ -n "$host_module" && "$host_module" != "$backend" ]]; then
         refusal="host and container bayes_store_module disagree (host='$host_module' container='$backend')"
       fi
+    else
+      # Explicitly supported separate case: no host local.cf on the
+      # mount source. The container-effective configuration (already
+      # fully read above) is authoritative and there is nothing to
+      # cross-check against.
+      info "no host local.cf at $host_cf; using container-effective Bayes configuration alone"
     fi
   fi
   if [[ -n "$refusal" ]]; then
@@ -1837,6 +2188,7 @@ check_e2e_delivery() {
 
   local run_token="spam-pipeline-test-$(date +%s)-$$"
   E2E_TEST_MAILDIR="$maildir"
+  E2E_TEST_MAILDIR_REAL="$candidate_real"
   E2E_TEST_TOKEN="$run_token"
   E2E_TEST_RECIPIENT="$recipient"
   E2E_TEST_DOMAIN="$domain_lc"
