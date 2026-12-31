@@ -2,8 +2,9 @@
 #
 #   make spam-test-ci    Mocked tests; no Docker daemon or root required.
 #   make spam-test-live  Read-only checks against the live mail host.
-#                        Optional disruptive checks require explicit opt-in
-#                        environment variables (see --help in the script).
+#                        There are no opt-in disruptive write checks:
+#                        do not set SPAM_TEST_BAYES or SPAM_TEST_E2E
+#                        expecting them to work (removed from the script).
 
 .PHONY: help spam-test-ci spam-test-live
 
