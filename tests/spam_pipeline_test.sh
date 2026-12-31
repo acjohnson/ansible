@@ -159,6 +159,62 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
+  # E2E cleanup substitution regression (extracted functions, no server):
+  # a token file replaced by a non-token regular file after enumeration
+  # must be refused with state retained -- never deleted and reported
+  # as verified cleanup. The grep override below performs the
+  # substitution at enumeration time, inside the cleanup call.
+  sed -n '/^resolve_path()/,/^# Single cleanup entry point/{/^# Single cleanup entry point/!p}' \
+    "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_funcs.sh"
+  cat >"$work/subst_harness.sh" <<'EOF'
+#!/bin/bash
+set -u
+pass() { printf 'PASS: %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; }
+info() { printf 'INFO: %s\n' "$*"; }
+ARM_SUBST=0
+SUBST_PATH=""
+grep() {
+  local out="" rc=0
+  out="$(/usr/bin/grep "$@" 2>/dev/null)" || rc=$?
+  if [[ "${ARM_SUBST:-0}" == "1" && -n "$out" && "$out" == *"$SUBST_PATH"* ]]; then
+    printf 'substituted non-token content\n' >"$SUBST_PATH"
+  fi
+  printf '%s' "$out"
+  return $rc
+}
+source "$1"
+R="$(mktemp -d)"
+MD="$R/vmail/example.com/spamtest/Maildir"
+mkdir -p "$MD"/{new,cur,.Spam/new,.Spam/cur}
+setup_globals() {
+  E2E_TEST_MAILDIR="$MD"
+  E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
+  E2E_TEST_TOKEN="tok123"
+}
+printf 'tok123\n' >"$MD/cur/realfile"
+setup_globals
+if e2e_cleanup; then echo "control: cleanup rc=0"; else echo "control: cleanup FAILED"; fi
+[[ ! -e "$MD/cur/realfile" ]] && echo "control: token file removed OK"
+printf 'tok123\n' >"$MD/cur/realfile"
+SUBST_PATH="$MD/cur/realfile"
+ARM_SUBST=1
+setup_globals
+if e2e_cleanup; then echo "subst: cleanup rc=0 BAD"; else echo "subst: cleanup refused OK"; fi
+if [[ -e "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "substituted non-token content" ]]; then
+  echo "subst: substituted file intact OK"
+fi
+[[ -n "$E2E_TEST_TOKEN" ]] && echo "subst: state retained OK"
+rm -rf "$R"
+EOF
+  subst_out="$(bash "$work/subst_harness.sh" "$work/e2e_funcs.sh" 2>&1)"
+  grep -q 'control: cleanup rc=0' <<<"$subst_out"
+  grep -q 'control: token file removed OK' <<<"$subst_out"
+  grep -q 'subst: cleanup refused OK' <<<"$subst_out"
+  grep -q 'subst: substituted file intact OK' <<<"$subst_out"
+  grep -q 'subst: state retained OK' <<<"$subst_out"
+  grep -q 'refusing deletion' <<<"$subst_out"
+
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
   python3 - "$repo_root" <<'PY'
@@ -409,35 +465,69 @@ e2e_validate_stored_maildir() {
 }
 
 
-# Delete $2 (a relative path below stored root $1) without following
-# symlinks: every component is opened with O_NOFOLLOW relative to a
-# dirfd, the stored root fd must still be the validated directory, and
-# the final component must be a regular file. A swapped component
-# anywhere below the root aborts the deletion instead of unlinking
-# outside the validated Maildir (TOCTOU-safe counterpart to the
-# canonical-path revalidation in e2e_validate_stored_maildir).
+# Delete the file at relative path $2 below stored root $1 (carrying
+# token $3, with enumeration-time stat identity $4 as
+# "dev:ino:size:mtime_sec") without following symlinks: every
+# component is opened with O_NOFOLLOW relative to a dirfd, the stored
+# root fd must still be the validated directory, and the final
+# component must still be the very file that was enumerated -- same
+# identity and still carrying the token when read through the opened
+# fd. A file substituted or modified after enumeration (identity or
+# token mismatch) is refused, never unlinked as if it were the
+# enumerated test delivery. This is the TOCTOU-safe counterpart to
+# the canonical-path revalidation in e2e_validate_stored_maildir.
 e2e_remove_contained() {
-  python3 - "$1" "$2" <<'PY'
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
 # e2e-remove-contained: dirfd-based contained deletion (see caller).
 import os
 import stat
 import sys
 
-root, rel = sys.argv[1], sys.argv[2]
+root, rel, token, expected = sys.argv[1:5]
 parts = rel.split("/")
 if not parts or any(part in ("", ".", "..") for part in parts):
+    print("refusing deletion: unsafe relative path", file=sys.stderr)
     sys.exit(3)
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     if os.readlink("/proc/self/fd/%d" % fd) != root:
+        print("refusing deletion: stored root changed", file=sys.stderr)
         sys.exit(5)
     for part in parts[:-1]:
         next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         os.close(fd)
         fd = next_fd
-    info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode):
-        sys.exit(4)
+    ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        info = os.fstat(ffd)
+        if not stat.S_ISREG(info.st_mode):
+            print("refusing deletion: not a regular file", file=sys.stderr)
+            sys.exit(4)
+        try:
+            exp = tuple(int(x) for x in expected.split(":"))
+        except ValueError:
+            print("refusing deletion: bad enumeration identity", file=sys.stderr)
+            sys.exit(6)
+        if (info.st_dev, info.st_ino, info.st_size, int(info.st_mtime)) != exp:
+            print("refusing deletion: file changed since enumeration", file=sys.stderr)
+            sys.exit(6)
+        needle = token.encode()
+        overlap = b""
+        found = False
+        while True:
+            chunk = os.read(ffd, 65536)
+            if not chunk:
+                break
+            buf = overlap + chunk
+            if needle in buf:
+                found = True
+                break
+            overlap = buf[-(len(needle) - 1):] if len(needle) > 1 else b""
+        if not found:
+            print("refusing deletion: file no longer carries the test token", file=sys.stderr)
+            sys.exit(7)
+    finally:
+        os.close(ffd)
     os.unlink(parts[-1], dir_fd=fd)
 finally:
     os.close(fd)
@@ -473,7 +563,7 @@ e2e_cleanup() {
     return 1
   fi
 
-  local f="" f_real="" rel="" removed=0 rc=0
+  local f="" f_real="" rel="" exp_stat="" removed=0 rc=0
   if [[ -n "$enum_out" ]]; then
     while IFS= read -r f; do
       [[ -f "$f" && ! -L "$f" ]] || continue
@@ -481,7 +571,11 @@ e2e_cleanup() {
       case "$f_real" in
         "$stored"/*)
           rel="${f_real#$stored/}"
-          if e2e_remove_contained "$stored" "$rel"; then
+          exp_stat="$(stat -c '%d:%i:%s:%Y' "$f_real" 2>/dev/null)" || exp_stat=""
+          if [[ -z "$exp_stat" ]]; then
+            fail "end-to-end cleanup could not stat enumerated test delivery $f_real (state retained for EXIT-trap retry)"
+            rc=1
+          elif e2e_remove_contained "$stored" "$rel" "$tok" "$exp_stat"; then
             removed=$((removed + 1))
           else
             fail "end-to-end cleanup failed to remove test delivery $f_real"
