@@ -23,8 +23,11 @@
 #       match SPAM_TEST_ALLOWED_RECIPIENT, or its localpart must be exactly
 #       "spamtest" with its domain exactly SPAM_TEST_ALLOWED_DOMAIN. The
 #       domain-qualified Maildir must already exist strictly inside the
-#       vmail tree; verify delivery outside the Spam folder, then remove
-#       only the delivered file(s) carrying this run's unique token.
+#       vmail tree; verify delivery outside the Spam folder, print the
+#       delivered pathname and identifying metadata (token, stat
+#       dev:ino:size:mtime), and leave the message in place for the
+#       operator to inspect and remove manually. This script performs
+#       no automatic deletion of E2E deliveries.
 #
 # Without those opt-ins, "make spam-test-live" is purely read-only.
 set -euo pipefail
@@ -40,7 +43,8 @@ Usage: tests/spam_pipeline_test.sh [ci|live|--help]
 
 Live-mode opt-ins (never enabled by default):
   SPAM_TEST_BAYES=1                     isolated Bayes learning test
-  SPAM_TEST_E2E=1                       end-to-end delivery test
+  SPAM_TEST_E2E=1                       end-to-end delivery test (tagged message
+                                        left in place for manual removal)
   SPAM_TEST_RECIPIENT=<addr>            dedicated test recipient (required
                                         with SPAM_TEST_E2E=1), plus an exact allowlist:
                                         SPAM_TEST_ALLOWED_RECIPIENT, or localpart exactly "spamtest" with SPAM_TEST_ALLOWED_DOMAIN)
@@ -159,96 +163,41 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
-  # E2E cleanup substitution regression (extracted functions, no server):
-  # a token file replaced by a non-token regular file after enumeration
-  # -- at enumeration time (grep override) or at deletion-helper entry,
-  # immediately before the unlink path (python3 override) -- must be
-  # refused with state retained, never deleted and reported as
-  # verified cleanup.
-  sed -n '/^resolve_path()/,/^# Single cleanup entry point/{/^# Single cleanup entry point/!p}' \
-    "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_funcs.sh"
-  cat >"$work/subst_harness.sh" <<'EOF'
+  # E2E manual-removal regression (extracted functions, no server):
+  # reporting a delivered token file must print its pathname and
+  # metadata and leave it intact -- this script performs no automatic
+  # deletion of E2E deliveries; the operator removes them manually.
+  sed -n '/^resolve_path()/,/^live_optin_cleanup()/{/^live_optin_cleanup()/!p}' \
+    "$repo_root/tests/spam_pipeline_test.sh" >"$work/e2e_report_funcs.sh"
+  cat >"$work/report_harness.sh" <<'EOF'
 #!/bin/bash
 set -u
 pass() { printf 'PASS: %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*" >&2; }
+fail() { printf 'FAIL: %s\n' "$*"; }
 info() { printf 'INFO: %s\n' "$*"; }
-ARM_SUBST=0
-ARM_SUBST_PY=0
-SUBST_PATH=""
-# Enumeration-time substitution: after the enumeration grep returns a
-# token path, replace its content with a non-token regular file.
-grep() {
-  local out="" rc=0
-  out="$(/usr/bin/grep "$@" 2>/dev/null)" || rc=$?
-  if [[ "${ARM_SUBST:-0}" == "1" && -n "$out" && "$out" == *"$SUBST_PATH"* ]]; then
-    printf 'substituted non-token content\n' >"$SUBST_PATH"
-  fi
-  printf '%s' "$out"
-  return $rc
-}
-# Deletion-time substitution: when the contained-deletion helper is
-# invoked (immediately before the unlink path), replace the token
-# file's content with a non-token regular file first.
-python3() {
-  if [[ "${1:-}" == "-" ]]; then
-    local code=""
-    code="$(cat)"
-    case "$code" in
-      *e2e-remove-contained*)
-        if [[ "${ARM_SUBST_PY:-0}" == "1" ]]; then
-          printf 'substituted non-token content\n' >"$SUBST_PATH"
-          ARM_SUBST_PY=0
-        fi ;;
-    esac
-    printf '%s' "$code" | /usr/bin/python3 "$@"
-    return $?
-  fi
-  exec /usr/bin/python3 "$@"
-}
 source "$1"
 R="$(mktemp -d)"
 MD="$R/vmail/example.com/spamtest/Maildir"
 mkdir -p "$MD"/{new,cur,.Spam/new,.Spam/cur}
-setup_globals() {
-  E2E_TEST_MAILDIR="$MD"
-  E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
-  E2E_TEST_TOKEN="tok123"
-}
-printf 'tok123\n' >"$MD/cur/realfile"
-setup_globals
-if e2e_cleanup; then echo "control: cleanup rc=0"; else echo "control: cleanup FAILED"; fi
-[[ ! -e "$MD/cur/realfile" ]] && echo "control: token file removed OK"
-printf 'tok123\n' >"$MD/cur/realfile"
-SUBST_PATH="$MD/cur/realfile"
-ARM_SUBST=1
-setup_globals
-if e2e_cleanup; then echo "subst: cleanup rc=0 BAD"; else echo "subst: cleanup refused OK"; fi
-if [[ -e "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "substituted non-token content" ]]; then
-  echo "subst: substituted file intact OK"
-fi
-[[ -n "$E2E_TEST_TOKEN" ]] && echo "subst: state retained OK"
-printf 'tok123\n' >"$MD/cur/realfile"
-ARM_SUBST=0
-ARM_SUBST_PY=1
-setup_globals
-if e2e_cleanup; then echo "subst2: cleanup rc=0 BAD"; else echo "subst2: cleanup refused OK"; fi
-if [[ -e "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "substituted non-token content" ]]; then
-  echo "subst2: substituted file intact OK"
-fi
-[[ -n "$E2E_TEST_TOKEN" ]] && echo "subst2: state retained OK"
+printf 'tok123 delivered\n' >"$MD/cur/realfile"
+E2E_TEST_MAILDIR="$MD"
+E2E_TEST_MAILDIR_REAL="$(resolve_path "$MD")"
+E2E_TEST_TOKEN="tok123"
+if e2e_report_delivery "$MD/cur/realfile"; then echo "report: rc=0"; else echo "report: rc=1 BAD"; fi
+if [[ -f "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == *"tok123"* ]]; then echo "report: file intact OK"; fi
+printf 'other content\n' >"$MD/cur/realfile"
+if e2e_report_delivery "$MD/cur/realfile"; then echo "subst: rc=0 BAD"; else echo "subst: report refused OK"; fi
+if [[ -f "$MD/cur/realfile" && "$(cat "$MD/cur/realfile")" == "other content" ]]; then echo "subst: substituted file intact OK"; fi
 rm -rf "$R"
 EOF
-  subst_out="$(bash "$work/subst_harness.sh" "$work/e2e_funcs.sh" 2>&1)"
-  grep -q 'control: cleanup rc=0' <<<"$subst_out"
-  grep -q 'control: token file removed OK' <<<"$subst_out"
-  grep -q 'subst: cleanup refused OK' <<<"$subst_out"
-  grep -q 'subst: substituted file intact OK' <<<"$subst_out"
-  grep -q 'subst: state retained OK' <<<"$subst_out"
-  grep -q 'refusing deletion' <<<"$subst_out"
-  grep -q 'subst2: cleanup refused OK' <<<"$subst_out"
-  grep -q 'subst2: substituted file intact OK' <<<"$subst_out"
-  grep -q 'subst2: state retained OK' <<<"$subst_out"
+  report_out="$(bash "$work/report_harness.sh" "$work/e2e_report_funcs.sh" 2>&1)"
+  grep -q 'report: rc=0' <<<"$report_out"
+  grep -q 'report: file intact OK' <<<"$report_out"
+  grep -q 'pathname:' <<<"$report_out"
+  grep -q 'stat dev:ino:size:mtime_sec:' <<<"$report_out"
+  grep -q 'left in place for manual' <<<"$report_out"
+  grep -q 'subst: report refused OK' <<<"$report_out"
+  grep -q 'subst: substituted file intact OK' <<<"$report_out"
 
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
@@ -338,8 +287,12 @@ assert 'E2E_TEST_MAILDIR_REAL' in script, 'canonical validated Maildir path miss
 assert 'SPAM_TEST_ALLOWED_RECIPIENT' in script, 'exact recipient allowlist missing'
 assert 'SPAM_TEST_ALLOWED_DOMAIN' in script, 'exact domain allowlist missing'
 assert 'could not verify removal' in script
-assert 'O_NOFOLLOW' in script, 'no-follow contained deletion missing'
-assert 'dir_fd' in script, 'dirfd-based contained deletion missing'
+assert 'e2e_report_delivery' in script, 'manual-removal E2E reporting missing'
+assert 'left in place for manual' in script, 'manual-removal instruction missing'
+assert 'os.' + 'unlink' not in script, 'automatic E2E unlink present'
+assert 'os.' + 'rename' not in script, 'automatic E2E rename present'
+assert 'e2e_' + 'cleanup' not in script, 'automatic E2E cleanup present'
+assert 'e2e_' + 'remove_contained' not in script, 'automatic E2E deletion helper present'
 for forbidden in ('systemctl' + ' stop', 'systemctl' + ' restart',
                   'service spamassassin' + ' stop',
                   'service spamassassin' + ' restart'):
@@ -454,257 +407,85 @@ bayes_backend_module() {
   printf '__undeterminable__'
 }
 
-# Remove ONLY this run's end-to-end test deliveries: regular, non-symlink
-# files strictly under the dedicated test recipient's canonical Maildir
-# that carry this run's unique token. Runs from the EXIT trap as well as
-# explicitly, so an interrupted test still cleans up its own files and
-# never touches real mail (which cannot carry the per-run token).
+# End-to-end delivery is verify-and-report only. This script performs
+# NO automatic deletion of the delivered test message: the dedicated
+# test Maildir lives in the shared vmail tree with no isolation
+# boundary (no exclusive control, other writers possible), so no
+# stat/token check followed by deletion can be made absolute here.
+# The delivered file is therefore left in place for the operator to
+# inspect and remove manually, after printing its pathname and
+# identifying metadata (per-run token, stat dev:ino:size:mtime_sec).
 #
 # Containment is pinned at validation time to the canonical (realpath)
-# Maildir in E2E_TEST_MAILDIR_REAL. Cleanup revalidates that the Maildir
-# and each of its subdirectories still resolve to exactly those stored
-# locations BEFORE any grep or deletion, enumerates/verifies only
-# under the stored real subdirectories, and deletes via no-follow
-# dirfd opens below the stored root, so a Maildir (or subdirectory)
-# swapped for a symlink -- before or during cleanup -- is refused
-# with state retained instead of deleting token files in the target.
+# Maildir in E2E_TEST_MAILDIR_REAL. Reporting re-resolves the delivered
+# path and refuses (leaving the file exactly as found) unless it is a
+# regular, non-symlink file strictly under that stored Maildir and
+# still carries this run's unique token. Reporting never moves or
+# deletes the file.
 E2E_TEST_MAILDIR=""
 E2E_TEST_MAILDIR_REAL=""
 E2E_TEST_TOKEN=""
 
-# Require the test Maildir (path $1) to still resolve to the canonical
-# path stored at validation time ($2), and each expected subdirectory
-# to still resolve to its expected location under it. Any mismatch or
-# missing subdirectory is a cleanup failure: record it and return
-# nonzero so state is retained for the EXIT trap.
-e2e_validate_stored_maildir() {
-  local md="$1" stored="$2" md_now="" sub_name="" sub="" sub_real=""
-  md_now="$(resolve_path "$md")"
-  if [[ "$md_now" != "$stored" ]]; then
-    fail "refusing end-to-end cleanup: test Maildir $md now resolves to $md_now, expected validated $stored (possible symlink swap; state retained for EXIT-trap retry)"
+# Print pathname + identifying metadata for the delivered file ($1),
+# for manual inspection/removal by the operator. Read-only.
+e2e_report_delivery() {
+  local delivered="${1:-}" tok="${E2E_TEST_TOKEN:-}" stored="${E2E_TEST_MAILDIR_REAL:-}"
+  if [[ -z "$delivered" || -z "$tok" || -z "$stored" ]]; then
+    fail "end-to-end delivery reporting refused: delivered path, test token, and validated Maildir (E2E_TEST_MAILDIR_REAL) must all be set (message, if any, left in place)"
     return 1
   fi
-  for sub_name in new cur .Spam/new .Spam/cur; do
-    sub="$stored/$sub_name"
-    if [[ ! -d "$sub" ]]; then
-      fail "end-to-end cleanup could not verify removal: expected Maildir subdirectory missing: $sub (state retained for EXIT-trap retry)"
-      return 1
-    fi
-    sub_real="$(resolve_path "$sub")"
-    if [[ "$sub_real" != "$sub" ]]; then
-      fail "refusing end-to-end cleanup: Maildir subdirectory $sub now resolves to $sub_real, expected $sub (possible symlink swap; state retained for EXIT-trap retry)"
-      return 1
-    fi
-  done
+  if [[ ! -f "$delivered" || -L "$delivered" ]]; then
+    fail "end-to-end delivery reporting refused: not a regular non-symlink file: $delivered (left in place)"
+    return 1
+  fi
+  local f_real=""
+  f_real="$(resolve_path "$delivered")"
+  case "$f_real" in
+    "$stored"/*) ;;
+    *)
+      fail "end-to-end delivery reporting refused: $f_real is outside validated test Maildir $stored (left in place)"
+      return 1 ;;
+  esac
+  if ! grep -q --fixed-strings -- "$tok" "$f_real" 2>/dev/null; then
+    fail "end-to-end delivery reporting refused: $f_real does not carry this run's test token $tok (left in place)"
+    return 1
+  fi
+  local meta=""
+  if ! meta="$(stat -c '%d:%i:%s:%Y' "$f_real" 2>/dev/null)" || [[ -z "$meta" ]]; then
+    fail "end-to-end delivery reporting could not stat $f_real (left in place for manual removal)"
+    return 1
+  fi
+  info "end-to-end test message left in place for manual inspection and removal (no automatic deletion by this script):"
+  info "  pathname: $f_real"
+  info "  token: $tok"
+  info "  stat dev:ino:size:mtime_sec: $meta"
+  info "  recipient Maildir: $stored"
+  info "  Remove this file manually after inspection; the script will not delete it."
+  pass "test message delivered and left in place for manual removal: $f_real"
   return 0
 }
 
-
-# Delete the file at relative path $2 below stored root $1 (carrying
-# token $3, with enumeration-time stat identity $4 as
-# "dev:ino:size:mtime_sec") without following symlinks: every
-# component is opened with O_NOFOLLOW relative to a dirfd, the stored
-# root fd must still be the validated directory, and the final
-# component must still be the very file that was enumerated -- same
-# identity and still carrying the token when read through the opened
-# fd. The entry is then captured by renaming it (same parent dirfd)
-# to an unpredictable quarantine name, the captured inode is
-# re-verified (identity + token) through a fresh fd, and only that
-# verified quarantine entry is unlinked. A file substituted at any
-# point -- before, during, or after the checks -- therefore fails
-# verification on the captured inode, is renamed back under its
-# original name, and is never deleted; identity/token checks alone
-# (without the capture) would leave a check-to-unlink race.
-e2e_remove_contained() {
-  python3 - "$1" "$2" "$3" "$4" <<'PY'
-# e2e-remove-contained: dirfd-based contained deletion (see caller).
-import os
-import secrets
-import stat
-import sys
-
-root, rel, token, expected = sys.argv[1:5]
-parts = rel.split("/")
-if not parts or any(part in ("", ".", "..") for part in parts):
-    print("refusing deletion: unsafe relative path", file=sys.stderr)
-    sys.exit(3)
-try:
-    exp = tuple(int(x) for x in expected.split(":"))
-except ValueError:
-    print("refusing deletion: bad enumeration identity", file=sys.stderr)
-    sys.exit(6)
-
-def verified(ffd):
-    info = os.fstat(ffd)
-    if not stat.S_ISREG(info.st_mode):
-        print("refusing deletion: not a regular file", file=sys.stderr)
-        return False
-    if (info.st_dev, info.st_ino, info.st_size, int(info.st_mtime)) != exp:
-        print("refusing deletion: file changed since enumeration", file=sys.stderr)
-        return False
-    needle = token.encode()
-    overlap = b""
-    while True:
-        chunk = os.read(ffd, 65536)
-        if not chunk:
-            break
-        buf = overlap + chunk
-        if needle in buf:
-            return True
-        overlap = buf[-(len(needle) - 1):] if len(needle) > 1 else b""
-    print("refusing deletion: file no longer carries the test token", file=sys.stderr)
-    return False
-
-fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-try:
-    if os.readlink("/proc/self/fd/%d" % fd) != root:
-        print("refusing deletion: stored root changed", file=sys.stderr)
-        sys.exit(5)
-    for part in parts[:-1]:
-        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        os.close(fd)
-        fd = next_fd
-    try:
-        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-    except OSError as exc:
-        print("refusing deletion: cannot open enumerated file (%s)" % exc, file=sys.stderr)
-        sys.exit(6)
-    try:
-        if not verified(ffd):
-            sys.exit(6)
-    finally:
-        os.close(ffd)
-    # Capture the entry by rename, then verify the captured inode
-    # before unlinking it. Whatever was renamed is either verified
-    # and deleted (the enumerated token file) or restored under its
-    # original name and refused (a substituted file) -- never deleted
-    # while unverified.
-    while True:
-        qname = ".spam-pipeline-quarantine-" + secrets.token_hex(16)
-        try:
-            os.stat(qname, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            break
-    os.rename(parts[-1], qname, src_dir_fd=fd, dst_dir_fd=fd)
-    ok = False
-    try:
-        qfd = os.open(qname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-        try:
-            ok = verified(qfd)
-        finally:
-            os.close(qfd)
-    except OSError:
-        ok = False
-    if not ok:
-        try:
-            os.rename(qname, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
-        except OSError:
-            print("refusing deletion: could not restore substituted file (left quarantined as %s)" % qname, file=sys.stderr)
-        sys.exit(6)
-    os.unlink(qname, dir_fd=fd)
-finally:
-    os.close(fd)
-PY
-}
-
-e2e_cleanup() {
-  local md="${E2E_TEST_MAILDIR:-}" tok="${E2E_TEST_TOKEN:-}"
-  [[ -n "$md" && -n "$tok" ]] || return 0
-  local stored="${E2E_TEST_MAILDIR_REAL:-}"
-  if [[ -z "$stored" ]]; then
-    fail "refusing end-to-end cleanup: validated canonical Maildir path (E2E_TEST_MAILDIR_REAL) is not set; state retained for EXIT-trap retry"
-    return 1
-  fi
-  # Revalidate containment BEFORE any grep or deletion. Enumeration and
-  # verification below use only the stored real subdirectories.
-  if ! e2e_validate_stored_maildir "$md" "$stored"; then
-    return 1
-  fi
-  local -a subs=()
-  local sub_name
-  for sub_name in new cur .Spam/new .Spam/cur; do
-    subs+=("$stored/$sub_name")
-  done
-
-  # Enumerate token-bearing files under the stored real subdirectories.
-  # grep exit 1 (no matches) is fine; exit >=2 is an inspection failure
-  # and fails closed with state retained -- never treated as verified.
-  local enum_out="" enum_rc=0
-  enum_out="$(grep -rl --fixed-strings -- "$tok" "${subs[@]}" 2>/dev/null)" || enum_rc=$?
-  if [[ "$enum_rc" -gt 1 ]]; then
-    fail "end-to-end cleanup could not enumerate test deliveries: Maildir inspection failed (grep exit $enum_rc; state retained for EXIT-trap retry)"
-    return 1
-  fi
-
-  local f="" f_real="" rel="" exp_stat="" removed=0 rc=0
-  if [[ -n "$enum_out" ]]; then
-    while IFS= read -r f; do
-      [[ -f "$f" && ! -L "$f" ]] || continue
-      f_real="$(resolve_path "$f")"
-      case "$f_real" in
-        "$stored"/*)
-          rel="${f_real#$stored/}"
-          exp_stat="$(stat -c '%d:%i:%s:%Y' "$f_real" 2>/dev/null)" || exp_stat=""
-          if [[ -z "$exp_stat" ]]; then
-            fail "end-to-end cleanup could not stat enumerated test delivery $f_real (state retained for EXIT-trap retry)"
-            rc=1
-          elif e2e_remove_contained "$stored" "$rel" "$tok" "$exp_stat"; then
-            removed=$((removed + 1))
-          else
-            fail "end-to-end cleanup failed to remove test delivery $f_real"
-            rc=1
-          fi ;;
-        *)
-          fail "end-to-end cleanup refusing to remove token match outside validated test Maildir: $f_real (expected under $stored; state retained for EXIT-trap retry)"
-          rc=1 ;;
-      esac
-    done <<<"$enum_out"
-  fi
-
-  # Revalidate before verification: a swap during enumeration/deletion
-  # must fail closed, not be grepped through as "verified".
-  if ! e2e_validate_stored_maildir "$md" "$stored"; then
-    return 1
-  fi
-
-  # Verify removal before reporting success. Any token file still present
-  # (including a skipped symlink) is a cleanup failure: record it, retain
-  # E2E_TEST_* state so the EXIT trap retries, and return nonzero.
-  local remaining="" grep_rc=0
-  remaining="$(grep -r --fixed-strings -l -- "$tok" "${subs[@]}" 2>/dev/null)" || grep_rc=$?
-  if [[ "$grep_rc" -gt 1 ]]; then
-    fail "end-to-end cleanup could not verify removal: Maildir inspection failed (grep exit $grep_rc; state retained for EXIT-trap retry)"
-    rc=1
-  elif [[ "$grep_rc" -eq 0 && -n "$remaining" ]]; then
-    fail "end-to-end cleanup left test message file(s) behind in $stored: $remaining"
-    rc=1
-  fi
-  if [[ "$rc" -eq 0 ]]; then
-    pass "removed $removed delivered test message file(s) from $stored (verified)"
-    E2E_TEST_TOKEN=""
-    E2E_TEST_MAILDIR=""
-    E2E_TEST_MAILDIR_REAL=""
-  fi
-  return "$rc"
-}
-
-# Single cleanup entry point for both opt-in write tests. Failures are
-# already recorded via fail() inside the helpers; this aggregates their
-# return codes so callers/traps cannot miss them.
+# Single cleanup entry point for the isolated-Bayes opt-in (the only
+# automatic cleanup retained: it removes only the isolated directory
+# this run created). The E2E test message is deliberately NOT cleaned
+# up here -- it is left in place for manual removal (see
+# e2e_report_delivery). Failures are already recorded via fail() inside
+# the helper; this propagates the return code so callers/traps cannot
+# miss it.
 live_optin_cleanup() {
   local rc=0
   isolated_cleanup || rc=1
-  e2e_cleanup || rc=1
   return "$rc"
 }
 
-# EXIT trap: retry any retained opt-in cleanup state, and make a cleanup
-# failure at exit time fail the run (exit 1) instead of silently leaving
-# test data behind.
+# EXIT trap: retry any retained isolated-Bayes cleanup state, and make
+# a cleanup failure at exit time fail the run (exit 1) instead of
+# silently leaving isolated test data behind. An E2E test message, if
+# one was delivered, is intentionally left in place for manual removal.
 live_exit_trap() {
   trap - EXIT
   if ! live_optin_cleanup; then
-    echo "FAIL: opt-in cleanup failed at exit; test data may remain behind" >&2
+    echo "FAIL: isolated Bayes cleanup failed at exit; isolated test data may remain behind (an E2E test message, if any, is intentionally left for manual removal)" >&2
     exit 1
   fi
 }
@@ -1199,7 +980,7 @@ check_e2e_delivery() {
   # exact canonical location is accepted. A legacy
   # <vmail>/<user>/Maildir is never used, and a Maildir that resolves
   # (via symlinks) anywhere else is refused. The canonical path is
-  # pinned for cleanup (see e2e_cleanup).
+  # pinned for delivery reporting (see e2e_report_delivery).
   local vroot_real maildir=""
   vroot_real="$(resolve_path "$VMAIL_ROOT")"
   local candidate="$VMAIL_ROOT/$domain_lc/$localpart_lc/Maildir" candidate_real=""
@@ -1278,10 +1059,11 @@ PY
       pass "clean test message delivered to Inbox (outside the Spam folder)" ;;
   esac
 
-  # Remove only this run's test file(s) (see e2e_cleanup: containment is
-  # revalidated against the stored canonical Maildir, removal is
-  # verified, and state is retained for the EXIT trap on failure).
-  e2e_cleanup || true
+  # Leave the delivered message in place for the operator: print its
+  # pathname and identifying metadata for manual removal. This script
+  # performs no automatic deletion of E2E deliveries (see
+  # e2e_report_delivery). Reporting failures are recorded via fail().
+  e2e_report_delivery "$delivered" || true
 }
 
 run_live() {
@@ -1292,8 +1074,10 @@ run_live() {
   BAYES_HOST_DIR="${BAYES_HOST_DIR:-/docker/spamassassin-bayes}"
   DCC_HOST_DIR="${DCC_HOST_DIR:-/docker/spamassassin-dcc}"
   VMAIL_ROOT="${VMAIL_ROOT:-/home/vmail}"
-  # Opt-in tests clean up after themselves even on failure/interruption;
-  # cleanup failures fail the run (see live_exit_trap).
+  # The isolated-Bayes opt-in cleans up after itself even on
+  # failure/interruption; cleanup failures fail the run (see
+  # live_exit_trap). An E2E test message is intentionally left in
+  # place for manual removal.
   trap live_exit_trap EXIT
 
   echo "Spam pipeline live checks (read-only by default)"
