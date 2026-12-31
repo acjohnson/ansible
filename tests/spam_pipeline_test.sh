@@ -273,12 +273,12 @@ check_postfix() {
   case "$command" in
     *"-d 127.0.0.1 -p 783"*"--max-size"*" -x -X"*" -e"*)
       pass "spamc targets 127.0.0.1:783 with -x -X before -e (no safe fallback)" ;;
-    *) fail "unexpected spamc invocation: ${command:-<none found>}" ;;
+    *) fail "unexpected spamc invocation (expected argv=/usr/bin/spamc -d 127.0.0.1 -p 783 --max-size above message_size_limit -x -X -e per roles/postfix/templates/master.cf.j2; if deployed master.cf differs, reapply playbook_postfix.yml): ${command:-<none found>}" ;;
   esac
   case "$command" in
     *"/usr/sbin/sendmail -G -oi -f \${sender} -- \${recipient}"*)
       pass "filtered mail is re-injected with sendmail -G -- \${recipient}" ;;
-    *) fail "unexpected sendmail re-injection line: ${command:-<none found>}" ;;
+    *) fail "unexpected sendmail re-injection line (expected /usr/sbin/sendmail -G -oi -f \${sender} -- \${recipient} per roles/postfix/templates/master.cf.j2): ${command:-<none found>}" ;;
   esac
   local limit cap
   limit="$(sed -n 's/^message_size_limit = \([0-9]*\).*/\1/p' "$main_cf" | head -1 || true)"
@@ -286,7 +286,7 @@ check_postfix() {
   if [[ "$limit" =~ ^[0-9]+$ && "$cap" =~ ^[0-9]+$ && "$cap" -gt "$limit" ]]; then
     pass "spamc --max-size ($cap) exceeds Postfix message_size_limit ($limit)"
   else
-    fail "cannot verify scan cap above message limit (cap='${cap:-?}', limit='${limit:-?}')"
+    fail "spamc --max-size does not exceed message_size_limit (cap='${cap:-?}', limit='${limit:-?}'; template uses --max-size 67108864 with message_size_limit 61440000 so all accepted mail is scanned)"
   fi
   if grep -q '^virtual_transport = dovecot' "$main_cf"; then
     pass "Postfix delivers via virtual_transport = dovecot"
@@ -297,7 +297,7 @@ check_postfix() {
     && grep -q '^spamassassin_destination_concurrency_limit = 5' "$main_cf"; then
     pass "spamassassin pipe recipient/concurrency limits are set"
   else
-    fail "spamassassin_destination_* limits missing in $main_cf"
+    fail "spamassassin_destination_* limits missing in $main_cf (expected spamassassin_destination_recipient_limit = 1 and spamassassin_destination_concurrency_limit = 5 per roles/postfix/templates/main.cf.j2)"
   fi
 }
 
