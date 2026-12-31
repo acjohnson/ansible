@@ -35,8 +35,11 @@ required_score 5.0
 #   Use Bayesian classifier (default: 1)
 use_bayes 1
 
-#   Bayesian classifier auto-learning (default: 1)
-bayes_auto_learn 1
+# Keep the shared database on the persistent volume used by spamd and sa-learn.
+bayes_path /var/lib/spamassassin/.spamassassin/bayes
+
+# Learn only through the explicit cron jobs, not from every scanned message.
+bayes_auto_learn 0
 
 bayes_ignore_header X-Bogosity
 bayes_ignore_header X-Spam-Flag

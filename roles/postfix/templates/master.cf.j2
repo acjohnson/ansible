@@ -127,8 +127,12 @@ smtp      inet  n       -       n       -       -       smtpd
         -o content_filter=spamassassin
 
 spamassassin unix -     n       n       -       -       pipe
-  user=debian-spamd argv=/usr/bin/spamc --max-size 2048000 -f -e
-  /usr/sbin/sendmail -oi -f ${sender} ${recipient}
+  # Scan everything Postfix accepts (64 MiB cap, above message_size_limit).
+  # -x disables safe fallback; -X makes an unavailable spamd a tempfail so
+  # Postfix defers the message instead of delivering it without scanning.
+  flags=Rq user=debian-spamd null_sender=
+  argv=/usr/bin/spamc -d 127.0.0.1 -p 783 --max-size 67108864 --connect-timeout 10 --timeout 120 -x -X -e
+  /usr/sbin/sendmail -G -oi -f ${sender} -- ${recipient}
 
 dovecot unix    -       n       n       -       -       pipe
    flags=DRhu user=vmail:mail argv=/usr/lib/dovecot/deliver -d $recipient

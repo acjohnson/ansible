@@ -1,0 +1,34 @@
+name: Spam pipeline safety
+
+on:
+  pull_request:
+    paths:
+      - "roles/spamassassin_docker/**"
+      - "roles/postfix/**"
+      - "roles/configure_container/templates/spamassassin/**"
+      - "roles/dovecot/**"
+      - "tests/spam_pipeline_test.sh"
+      - ".github/workflows/spam-pipeline.yml"
+  push:
+    paths:
+      - "roles/spamassassin_docker/**"
+      - "roles/postfix/**"
+      - "roles/configure_container/templates/spamassassin/**"
+      - "roles/dovecot/**"
+      - "tests/spam_pipeline_test.sh"
+      - ".github/workflows/spam-pipeline.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install validation dependencies
+        run: python3 -m pip install --quiet pyyaml jinja2
+      - name: Test spam pipeline
+        run: bash tests/spam_pipeline_test.sh

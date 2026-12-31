@@ -56,9 +56,9 @@ loadplugin Mail::SpamAssassin::Plugin::AutoLearnThreshold
 #
 #loadplugin Mail::SpamAssassin::Plugin::AccessDB
 
-# WhitelistSubject - Whitelist/Blacklist certain subject regular expressions
+# WelcomeListSubject - Whitelist/Blacklist certain subject regular expressions
 #
-loadplugin Mail::SpamAssassin::Plugin::WhiteListSubject
+loadplugin Mail::SpamAssassin::Plugin::WelcomeListSubject
 
 ###########################################################################
 # experimental plugins
