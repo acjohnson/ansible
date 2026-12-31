@@ -19,15 +19,16 @@
 
   - name: Create data directories for volume mounts
     file:
-      path: "{{ item }}"
+      path: "{{ item.path }}"
       state: directory
+      # This is the container's debian-spamd UID, not the host user's UID 111.
       owner: "996"
       group: "996"
-      mode: "0755"
+      mode: "{{ item.mode }}"
     with_items:
-      - /docker/spamassassin-bayes
-      - /docker/spamassassin-bayes/.spamassassin
-      - /docker/spamassassin-dcc
+      - { path: /docker/spamassassin-bayes, mode: "0755" }
+      - { path: /docker/spamassassin-bayes/.spamassassin, mode: "0700" }
+      - { path: /docker/spamassassin-dcc, mode: "0755" }
 
 
   - name: Setup learn_spam and report_spam

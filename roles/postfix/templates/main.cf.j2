@@ -76,6 +76,14 @@ inet_interfaces = all
 
 dovecot_destination_recipient_limit = 1
 dovecot_destination_concurrency_limit = 1
+
+# The content filter handles one recipient per invocation and has five spamd
+# children available. Bound concurrency to avoid overloading the scanner.
+spamassassin_destination_recipient_limit = 1
+spamassassin_destination_concurrency_limit = 5
+
+# spamc's scan cap in master.cf is 64 MiB, above this Postfix limit. Mail
+# larger than this is rejected by Postfix instead of bypassing the filter.
 message_size_limit = 61440000
 
 ########### Virtual Domains Users ######
