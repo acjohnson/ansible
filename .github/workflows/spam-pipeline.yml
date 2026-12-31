@@ -7,6 +7,7 @@ on:
       - "roles/postfix/**"
       - "roles/configure_container/templates/spamassassin/**"
       - "roles/dovecot/**"
+      - "Makefile"
       - "tests/spam_pipeline_test.sh"
       - ".github/workflows/spam-pipeline.yml"
   push:
@@ -15,6 +16,7 @@ on:
       - "roles/postfix/**"
       - "roles/configure_container/templates/spamassassin/**"
       - "roles/dovecot/**"
+      - "Makefile"
       - "tests/spam_pipeline_test.sh"
       - ".github/workflows/spam-pipeline.yml"
 
@@ -31,4 +33,4 @@ jobs:
       - name: Install validation dependencies
         run: python3 -m pip install --quiet pyyaml jinja2
       - name: Test spam pipeline
-        run: bash tests/spam_pipeline_test.sh
+        run: make spam-test-ci
