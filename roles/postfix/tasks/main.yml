@@ -155,7 +155,7 @@
   file:
     path: '/etc/postfix/dh2048.pem'
     owner: root
-    group: postfix 
+    group: postfix
     mode: '0640'
 
 - name: Run postfix set-permissions
