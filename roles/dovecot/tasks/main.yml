@@ -52,12 +52,17 @@
     mode: 0644
     owner: dovecot
     group: dovecot
+    backup: yes
+  notify:
+    - Validate dovecot configuration
+    - Restart dovecot
   with_items:
     - { src: "dovecot.conf.j2", dest: "/etc/dovecot/dovecot.conf" }
     - { src: "global.sieve.j2", dest: "/etc/dovecot/sieve/global.sieve" }
 
 - name: Compile dovecot global.sieve
-  shell: "/usr/bin/sievec {{ item }} 2>/dev/null"
+  shell: "/usr/bin/sievec {{ item }}"
+  changed_when: false
   with_items:
     - /etc/dovecot/sieve/global.sieve
 
@@ -100,5 +105,5 @@
 - name: Ensure dovecot is enabled and running
   service:
     name: dovecot
-    state: restarted
+    state: started
     enabled: yes

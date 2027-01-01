@@ -14,6 +14,10 @@
     mode: 0644
     owner: root
     group: postfix
+    backup: yes
+  notify:
+    - Validate postfix configuration
+    - Restart postfix
   with_items:
     - main.cf
     - master.cf
@@ -30,9 +34,14 @@
     mode: 0644
     owner: root
     group: postfix
+    backup: yes
+  notify:
+    - Validate postfix configuration
+    - Restart postfix
 
 - name: Compile postfix maps
-  shell: "/usr/sbin/postmap {{ item }} 2>/dev/null"
+  shell: "/usr/sbin/postmap {{ item }}"
+  changed_when: false
   args:
     chdir: /etc/postfix
   with_items:
@@ -54,9 +63,10 @@
 
 - name: Run postfix set-permissions
   shell: "/sbin/postfix set-permissions"
+  changed_when: false
 
 - name: Ensure postfix is started and enabled
   service:
     name: postfix
     enabled: yes
-    state: restarted
+    state: started

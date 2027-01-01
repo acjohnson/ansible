@@ -1,0 +1,10 @@
+---
+# Order matters: handlers flush in definition order, so validation
+# always runs before the restart that uses the new configuration.
+- name: Validate postfix configuration
+  command: /usr/sbin/postfix check
+
+- name: Restart postfix
+  service:
+    name: postfix
+    state: restarted

@@ -1,0 +1,15 @@
+---
+# Order matters: handlers flush in definition order.
+- name: Reload systemd daemon
+  systemd:
+    daemon_reload: yes
+
+- name: Restart denyhosts service
+  service:
+    name: denyhosts
+    state: restarted
+
+- name: Restart denyhosts
+  service:
+    name: denyhosts
+    state: restarted
