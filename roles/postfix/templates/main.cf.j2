@@ -19,7 +19,6 @@ tls_random_source = dev:/dev/urandom
 tls_eecdh_ultra_curve = X448 X25519
 
 # SMTP TLS parameters
-smtp_use_tls = yes
 smtp_tls_security_level = may
 smtp_tls_loglevel = 1
 smtp_tls_cert_file = {{ postfix_ssl_cert_file }}
@@ -42,11 +41,9 @@ smtpd_tls_session_cache_database = btree:/var/lib/postfix/smtpd_scache
 smtpd_tls_mandatory_ciphers = high
 smtpd_tls_mandatory_exclude_ciphers = aNULL, MD5
 smtpd_tls_exclude_ciphers = aNULL, eNULL, EXPORT, DES, RC4, MD5, PSK, aECDH, EDH-DSS-DES-CBC3-SHA, EDH-RSA-DES-CDC3-SHA, KRB5-DE5, CBC3-SHA
-smtpd_tls_dh1024_param_file = /etc/postfix/dh2048.pem
 smtpd_tls_auth_only = yes
 smtpd_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
 smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
-smtpd_tls_eecdh_grade = ultra
 
 # Reject unlisted sender and recipient
 smtpd_reject_unlisted_recipient = yes
@@ -169,4 +166,4 @@ milter_default_action = {{ dkim_milter_default_action | default('tempfail') }}
 non_smtpd_milters = inet:{{ dkim_listen_address | default('127.0.0.1') }}:{{ dkim_listen_port | default(8891) }}
 {% endif %}
 # Disable postfix backwards compatibility
-compatibility_level = 2
+compatibility_level = 3.6
