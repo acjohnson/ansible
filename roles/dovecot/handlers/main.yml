@@ -1,0 +1,10 @@
+---
+# Order matters: handlers flush in definition order, so validation
+# always runs before the restart that uses the new configuration.
+- name: Validate dovecot configuration
+  command: /usr/bin/doveconf -n
+
+- name: Restart dovecot
+  service:
+    name: dovecot
+    state: restarted

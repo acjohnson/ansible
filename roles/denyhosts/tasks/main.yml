@@ -40,6 +40,8 @@
     src: "{{ item.src }}"
     dest: "{{ item.dest }}"
     mode: 0644
+    backup: yes
+  notify: Restart denyhosts
   with_items:
     - { src: "denyhosts.conf-{{ denyhosts_branch }}.j2", dest: "/etc/denyhosts.conf" }
     - { src: "allowed-hosts.j2", dest: "/var/lib/denyhosts/allowed-hosts" }
@@ -56,6 +58,10 @@
     src: denyhosts.service.j2
     dest: /etc/systemd/system/denyhosts.service
     mode: 0644
+    backup: yes
+  notify:
+    - Reload systemd daemon
+    - Restart denyhosts service
 
 - name: Issue systemctl daemon-reload in case unit file changed
   systemd:
@@ -65,13 +71,13 @@
   service:
     name: rsyslog
     enabled: yes
-    state: restarted
+    state: started
 
 - name: Ensure denyhosts is enabled and running
   service:
     name: denyhosts
     enabled: yes
-    state: restarted
+    state: started
 
 - name: Create iptables wrapper script (optional)
   template:
