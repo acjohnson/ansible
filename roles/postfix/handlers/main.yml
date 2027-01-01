@@ -8,3 +8,12 @@
   service:
     name: postfix
     state: restarted
+
+# Guarded by dkim_enabled: while signing is disabled the service is
+# kept stopped, and config provisioning alone must not start it via
+# this handler.
+- name: Restart opendkim
+  service:
+    name: opendkim
+    state: restarted
+  when: dkim_enabled

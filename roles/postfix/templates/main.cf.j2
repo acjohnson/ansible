@@ -160,5 +160,13 @@ smtpd_error_sleep_time = 60
 smtpd_soft_error_limit = 60
 smtpd_hard_error_limit = 10
 
+{% if dkim_enabled | default(false) %}
+# DKIM signing via OpenDKIM, as a non-SMTPD milter: it runs at pickup
+# time, i.e. after the SpamAssassin content filter for authenticated
+# submission mail and for locally submitted mail. Inbound SMTP mail is
+# delivered directly and never signed here.
+milter_default_action = {{ dkim_milter_default_action | default('tempfail') }}
+non_smtpd_milters = inet:{{ dkim_listen_address | default('127.0.0.1') }}:{{ dkim_listen_port | default(8891) }}
+{% endif %}
 # Disable postfix backwards compatibility
 compatibility_level = 2

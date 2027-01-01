@@ -1,0 +1,18 @@
+# OpenDKIM configuration — managed by Ansible
+# (roles/postfix/templates/opendkim.conf.j2). Signing only; inbound
+# verification is out of scope for now.
+AutoRestart Yes
+AutoRestartRateLimit 10/1h
+UMask 002
+Syslog yes
+SyslogFacility mail
+Canonicalization relaxed/simple
+Mode s
+Socket inet:{{ dkim_listen_port }}@{{ dkim_listen_address }}
+PidFile /run/opendkim/opendkim.pid
+SignatureAlgorithm rsa-sha256
+MinimumKeyBits 2048
+ExternalIgnoreList refile:/etc/opendkim/TrustedHosts
+InternalHosts refile:/etc/opendkim/TrustedHosts
+KeyTable refile:/etc/opendkim/KeyTable
+SigningTable refile:/etc/opendkim/SigningTable

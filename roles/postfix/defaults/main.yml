@@ -7,3 +7,17 @@ postfix_ssl_dir: /etc/ssl/mail
 postfix_ssl_ca_file: "{{ postfix_ssl_dir }}/ca.pem"
 postfix_ssl_cert_file: "{{ postfix_ssl_dir }}/cert.pem"
 postfix_ssl_key_file: "{{ postfix_ssl_dir }}/key.pem"
+
+# DKIM signing via OpenDKIM. Provisioning (package, config, key
+# generation) runs when dkim_enabled or dkim_provision_keys is true;
+# signing itself (Postfix milter + running service) only follows
+# dkim_enabled, so keys/TXT records can be published in DNS first.
+dkim_enabled: false
+dkim_provision_keys: true
+dkim_selector: mail
+dkim_domains:
+  - "{{ postfix_domain }}"
+dkim_key_dir: /etc/opendkim/keys
+dkim_listen_address: 127.0.0.1
+dkim_listen_port: 8891
+dkim_milter_default_action: tempfail
