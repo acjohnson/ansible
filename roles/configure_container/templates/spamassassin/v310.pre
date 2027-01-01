@@ -23,17 +23,12 @@
 #
 #loadplugin Mail::SpamAssassin::Plugin::DCC
 
-# Pyzor - perform Pyzor message checks.
-#
-loadplugin Mail::SpamAssassin::Plugin::Pyzor
-
-# Razor2 - perform Razor2 message checks.
-#
-loadplugin Mail::SpamAssassin::Plugin::Razor2
-
-# SpamCop - perform SpamCop message reporting
-#
-loadplugin Mail::SpamAssassin::Plugin::SpamCop
+# Pyzor / Razor2 / SpamCop plugins removed 2026-12-31: no activity
+# from any of them in spamd debug logs (the only "spamcop" lines were
+# the stock RCVD_IN_BL_SPAMCOP_NET DNSBL rule, a different thing), and
+# their reporting/checksum networks are effectively dormant. Removing
+# the loads also drops their per-message network latency. Re-enable
+# here if hit data ever shows otherwise.
 
 # AntiVirus - some simple anti-virus checks, this is not a replacement
 # for an anti-virus filter like Clam AntiVirus
