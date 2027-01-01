@@ -7,14 +7,25 @@
 #   live  Read-only checks against the deployed pipeline on the mail host,
 #         run from this Ansible checkout. Postfix/Dovecot configuration,
 #         SpamAssassin lint, Bayes mount/ownership/database state, and DCC
-#         map/server state are inspected without modifying them.
+#         map/server state are inspected without modifying them. The one
+#         exception is the DCC debug scan described below.
 #
-# Live mode is purely read-only: it never stops production services,
-# never deletes or delivers mail, and never runs learning -- against
-# real Maildirs or an isolated database. Live write-path checks
-# (Bayes learning, end-to-end delivery through Postfix/spamc/spamd/
-# Dovecot) are intentionally not part of this entrypoint; they remain
-# separate manual on-host validation, unproven by CI.
+# Live mode never stops production services, never deletes or delivers
+# mail, and never runs learning -- against real Maildirs or an isolated
+# database. Live write-path checks (Bayes learning, end-to-end delivery
+# through Postfix/spamc/spamd/Dovecot) are intentionally not part of
+# this entrypoint; they remain separate manual on-host validation,
+# unproven by CI.
+#
+# The DCC debug scan (check_dcc_debug, run by the operator's explicit
+# live run) feeds the GTUBE fixture tests/fixtures/known-spam.eml to
+# "spamassassin -t -D dcc" inside the container and requires debug
+# evidence that DCC actually responded. Test mode prevents learning or
+# reporting the message, but the scan may contact DCC servers and may
+# update DCC map RTT data even with -t; it is not zero-network-contact
+# and not necessarily state-read-only. A response proves only that DCC
+# answered this scan -- not mail delivery, Bayes learning, or DCC
+# effectiveness.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -141,6 +152,75 @@ EOF
     bash "$repo_root/roles/spamassassin_docker/files/learn_spam.sh" >/dev/null
   grep -q -- '--sync' "$MOCK_DIR/args.1"
 
+  # DCC debug scan regression (extracted real functions, stub docker;
+  # no DCC contact): invocation must be docker exec -i as debian-spamd
+  # with HOME=/var/lib/spamassassin running spamassassin -t -D dcc on
+  # the GTUBE fixture via stdin, and PASS requires the debug
+  # "responded with 'X-DCC" evidence line -- not exit status alone and
+  # not a final X-DCC header in the scanned output.
+  grep -Fq 'GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL' \
+    "$repo_root/tests/fixtures/known-spam.eml"
+  grep -Fq 'Subject: GTUBE integration test' \
+    "$repo_root/tests/fixtures/known-spam.eml"
+  sed -n '/^sa_exec_i()/,/^}/p' \
+    "$repo_root/tests/spam_pipeline_test.sh" >"$work/dcc_funcs.sh"
+  sed -n '/^check_dcc_debug()/,/^}/p' \
+    "$repo_root/tests/spam_pipeline_test.sh" >>"$work/dcc_funcs.sh"
+  cat >"$work/dcc_harness.sh" <<'EOF'
+#!/bin/bash
+set -u
+pass() { printf 'PASS: %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*"; }
+info() { printf 'INFO: %s\n' "$*"; }
+source "$1"
+repo_root="$2"
+SPAM_CONTAINER="spamassassin"
+MOCK_DOCKER_ARGS="$3.args"
+MOCK_STDIN_FILE="$3.stdin"
+docker() {
+  printf '%s\n' "$*" >"$MOCK_DOCKER_ARGS"
+  cat >"$MOCK_STDIN_FILE"
+  printf '%s' "$MOCK_SCAN_OUT"
+  return "$MOCK_SCAN_RC"
+}
+run_case() {
+  local name="$1"
+  check_dcc_debug
+  echo "CASE $name done"
+  if grep -q 'spamassassin -t -D dcc' "$MOCK_DOCKER_ARGS"; then echo "ARGS $name scan-ok"; else echo "ARGS $name MISMATCH"; fi
+  if grep -q -- '--user debian-spamd' "$MOCK_DOCKER_ARGS" && grep -q 'HOME=/var/lib/spamassassin' "$MOCK_DOCKER_ARGS" && grep -q 'exec -i' "$MOCK_DOCKER_ARGS"; then echo "ARGS $name exec-ok"; else echo "ARGS $name exec-MISMATCH"; fi
+  if cmp -s "$MOCK_STDIN_FILE" "$repo_root/tests/fixtures/known-spam.eml"; then echo "STDIN $name fixture-ok"; else echo "STDIN $name MISMATCH"; fi
+}
+# Evidence present (scan exit 1 on purpose: exit status must not decide).
+MOCK_SCAN_OUT="debug: DCC: dccproc responded with 'X-DCC-MARK: --nospam-0-dynamic--'
+X-DCC used 1 requests reported 0 checksum 0
+"
+MOCK_SCAN_RC=1
+run_case responded
+# Final X-DCC header only, exit 0: must FAIL (header alone is not proof).
+MOCK_SCAN_OUT="X-DCC: dcc.example.net 1234
+X-Spam-Status: Yes
+"
+MOCK_SCAN_RC=0
+run_case header-only
+# Scan cannot run: nonzero exit, diagnostics must be surfaced, FAIL.
+MOCK_SCAN_OUT="docker: container is not running
+"
+MOCK_SCAN_RC=1
+run_case cannot-run
+EOF
+  dcc_out="$(bash "$work/dcc_harness.sh" "$work/dcc_funcs.sh" "$repo_root" "$work/dcc" 2>&1)"
+  grep -q "PASS: DCC debug scan received an actual DCC response" <<<"$dcc_out"
+  grep -q 'ARGS responded scan-ok' <<<"$dcc_out"
+  grep -q 'ARGS responded exec-ok' <<<"$dcc_out"
+  grep -q 'STDIN responded fixture-ok' <<<"$dcc_out"
+  grep -q 'ARGS header-only scan-ok' <<<"$dcc_out"
+  grep -q 'ARGS cannot-run scan-ok' <<<"$dcc_out"
+  dcc_fail_count="$(grep -c 'FAIL: DCC debug scan produced no evidence' <<<"$dcc_out" || true)"
+  [[ "$dcc_fail_count" == 2 ]]
+  grep -q 'DCC debug scan diagnostics' <<<"$dcc_out"
+  grep -q 'docker: container is not running' <<<"$dcc_out"
+
   # Validate YAML, rendered templates, and the final delivery path. The workflow
   # installs PyYAML and Jinja2 before invoking this script.
   python3 - "$repo_root" <<'PY'
@@ -252,6 +332,10 @@ info() { printf 'INFO: %s\n' "$*"; }
 # the same HOME the production learning jobs use.
 sa_exec() {
   docker exec --user debian-spamd --env HOME=/var/lib/spamassassin \
+    "$SPAM_CONTAINER" "$@"
+}
+sa_exec_i() {
+  docker exec -i --user debian-spamd --env HOME=/var/lib/spamassassin \
     "$SPAM_CONTAINER" "$@"
 }
 
@@ -489,6 +573,38 @@ check_dcc() {
   done
 }
 
+# Live DCC debug scan: feed the GTUBE fixture to the scanner inside the
+# container (spamassassin -t -D dcc, the Docker integration test's
+# behavioral reference) and require debug evidence of an actual DCC
+# response -- a "dccproc responded with 'X-DCC..." (or dccifd) line in
+# the debug output. Neither the scanner exit status alone nor a final
+# X-DCC header in the scanned output counts as proof. The scan may
+# contact DCC servers and update map RTT data even with -t (see header);
+# it never delivers mail, learns, or starts dccifd.
+check_dcc_debug() {
+  local fixture="$repo_root/tests/fixtures/known-spam.eml"
+  if [[ ! -s "$fixture" ]]; then
+    fail "DCC debug scan fixture missing or empty: $fixture (cannot run scan)"
+    return 0
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    fail "docker CLI not found; cannot run DCC debug scan in container $SPAM_CONTAINER"
+    return 0
+  fi
+  local out="" rc=0 evidence=""
+  out="$(sa_exec_i spamassassin -t -D dcc <"$fixture" 2>&1)" || rc=$?
+  evidence="$(printf '%s\n' "$out" | grep -E "dcc(proc|ifd) responded with 'X-DCC" | head -1 || true)"
+  if [[ -n "$evidence" ]]; then
+    info "DCC debug response evidence: $evidence"
+    pass "DCC debug scan received an actual DCC response (dccproc/dccifd responded with X-DCC) for the GTUBE fixture"
+  else
+    fail "DCC debug scan produced no evidence of an actual DCC response (expected debug line matching dcc(proc|ifd) responded with 'X-DCC'; scanner exit $rc; exit status or a final X-DCC header alone is not proof)"
+    info "DCC debug scan diagnostics (last 20 lines of combined stdout/stderr):"
+    printf '%s\n' "$out" | tail -n 20 | while IFS= read -r line; do info "  $line"; done || true
+  fi
+  return 0
+}
+
 run_live() {
   SPAM_CONTAINER="${SPAMASSASSIN_CONTAINER:-spamassassin}"
   POSTFIX_DIR="${POSTFIX_DIR:-/etc/postfix}"
@@ -496,7 +612,7 @@ run_live() {
   DOVECOT_SIEVE="${DOVECOT_SIEVE:-/etc/dovecot/sieve/global.sieve}"
   BAYES_HOST_DIR="${BAYES_HOST_DIR:-/docker/spamassassin-bayes}"
   DCC_HOST_DIR="${DCC_HOST_DIR:-/docker/spamassassin-dcc}"
-  echo "Spam pipeline live checks (read-only)"
+  echo "Spam pipeline live checks (read-only, plus DCC debug scan)"
   echo "  container:    $SPAM_CONTAINER"
   echo "  postfix dir:  $POSTFIX_DIR"
   echo "  bayes mount:  $BAYES_HOST_DIR"
@@ -508,6 +624,7 @@ run_live() {
   check_container_posture
   check_bayes_mount
   check_dcc
+  check_dcc_debug
   echo
   echo "Live checks: $live_passes passed, $live_failures failed"
   [[ "$live_failures" -eq 0 ]]

@@ -1,0 +1,12 @@
+Received: from mail.example.net (mail.example.net [8.8.8.8])
+    by mx.example.org with ESMTP id integration;
+    Thu, 1 Jan 2026 00:00:00 +0000
+From: Bulk Test <bulk@example.net>
+To: recipient@example.org
+Subject: GTUBE integration test
+Message-ID: <gtube-integration@example.net>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X
