@@ -69,12 +69,13 @@ whitelist_from announce@christiancinema.com
 whitelist_from noreply@oldchicago.com
 
 dns_server 1.1.1.1
-dns_server 8.8.8.8
 
-header    RCVD_IN_SC_SPAM   eval:check_rbl('spamcannibal', 'bl.spamcannibal.org.')
-describe  RCVD_IN_SC_SPAM   SpamCannibal: sender is a spam source
-tflags    RCVD_IN_SC_SPAM   net
-score   RCVD_IN_SC_SPAM   2.2
+# Removed dead-zone DNSBL rules (verified no NS records, 2026-12-31):
+# RCVD_IN_SC_SPAM (bl.spamcannibal.org), RCVD_IN_LB_SPAM (ubl.lashback.com),
+# RCVD_IN_UNSUBSCORE (ubl.unsubscore.com), RCVD_IN_S5HBL (all.s5h.net).
+# Remaining custom zones verified alive: UCEPROTECT 1-3, backscatterer,
+# truncate.gbudb.net (RCVD_IN_TRUNC).
+dns_server 8.8.8.8
 
 # UCEPROTECT1 (open relays/proxys/dialups) http://uceprotect.net
 header          RCVD_IN_UCEPROTECT1 eval:check_rbl_txt('uceprotect1', 'dnsbl-1.uceprotect.net')
@@ -94,30 +95,15 @@ describe        RCVD_IN_UCEPROTECT3 Network listed in dnsbl-3.uceprotect.net
 tflags          RCVD_IN_UCEPROTECT3 net
 score           RCVD_IN_UCEPROTECT3 1.3
 
-header    RCVD_IN_LB_SPAM   eval:check_rbl('lashback', 'ubl.lashback.com')
-describe  RCVD_IN_LB_SPAM   LASHBACK: sender is a spam source
-tflags    RCVD_IN_LB_SPAM   net
-score   RCVD_IN_LB_SPAM   1.9
-
 header    RCVD_IN_BS_SPAM   eval:check_rbl('backscatterer', 'ips.backscatterer.org')
 describe  RCVD_IN_BS_SPAM   BACKSCATTERER: sender is a spam source
 tflags    RCVD_IN_BS_SPAM   net
 score   RCVD_IN_BS_SPAM   1.9
 
-header    RCVD_IN_UNSUBSCORE  eval:check_rbl('unsubscore-lastexternal','ubl.unsubscore.com.')
-describe  RCVD_IN_UNSUBSCORE  Listed in Lashback unsubscore.com
-tflags    RCVD_IN_UNSUBSCORE  net
-score   RCVD_IN_UNSUBSCORE  1.9
-
 header    RCVD_IN_TRUNC   eval:check_rbl('truncate','truncate.gbudb.net')
 describe  RCVD_IN_TRUNC   Listed in truncate.gbudb.net rbl
 tflags    RCVD_IN_TRUNC   net
 score   RCVD_IN_TRUNC   1.9
-
-header          RCVD_IN_S5HBL     eval:check_rbl('s5hbl', 'all.s5h.net')
-describe        RCVD_IN_S5HBL   Listed at all.s5h.net rbl
-tflags          RCVD_IN_S5HBL   net
-score           RCVD_IN_S5HBL   1.9
 
 # MailSpike is included in SpamAssassin 3.4+
 if (version >= 3.004000)
