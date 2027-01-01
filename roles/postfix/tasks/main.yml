@@ -57,6 +57,12 @@
     mode: '0700'
   when: dkim_enabled or dkim_provision_keys
 
+# Run as root (the playbook's become user), not as opendkim: the
+# opendkim account's home is the systemd runtime dir /run/opendkim,
+# and genkey under that account left no file in the key directory
+# (observed on the mail host 2027-01-01: task "changed" but the
+# .private key was absent at the permissions task). Ownership is
+# set to opendkim by the permissions task below.
 - name: Generate DKIM keys
   command: >-
     opendkim-genkey
@@ -64,8 +70,8 @@
     -d {{ item }}
     -s {{ dkim_selector }}
   become: true
-  become_user: opendkim
   args:
+    chdir: "{{ dkim_key_dir }}"
     creates: "{{ dkim_key_dir }}/{{ dkim_selector }}._domainkey.{{ item }}.private"
   with_items: "{{ dkim_domains }}"
   when: dkim_enabled or dkim_provision_keys
