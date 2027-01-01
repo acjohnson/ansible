@@ -1,0 +1,4 @@
+# DKIM keys: <selector>._domainkey.<domain> -> <domain>:<selector>:<keyfile>
+{% for domain in dkim_domains %}
+{{ dkim_selector }}._domainkey.{{ domain }} {{ domain }}:{{ dkim_selector }}:{{ dkim_key_dir }}/{{ dkim_selector }}._domainkey.{{ domain }}.private
+{% endfor %}

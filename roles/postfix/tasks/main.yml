@@ -39,6 +39,96 @@
     - Validate postfix configuration
     - Restart postfix
 
+- name: Install OpenDKIM packages
+  package:
+    name: "{{ item }}"
+    state: latest
+  with_items:
+    - opendkim
+    - opendkim-tools
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Create OpenDKIM key directory
+  file:
+    path: "{{ dkim_key_dir }}"
+    state: directory
+    owner: opendkim
+    group: opendkim
+    mode: '0700'
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Generate DKIM keys
+  command: >-
+    opendkim-genkey
+    -D {{ dkim_key_dir }}
+    -d {{ item }}
+    -s {{ dkim_selector }}
+  become: true
+  become_user: opendkim
+  args:
+    creates: "{{ dkim_key_dir }}/{{ dkim_selector }}._domainkey.{{ item }}.private"
+  with_items: "{{ dkim_domains }}"
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Set DKIM key permissions
+  file:
+    path: "{{ dkim_key_dir }}/{{ dkim_selector }}._domainkey.{{ item }}.private"
+    owner: opendkim
+    group: opendkim
+    mode: '0600'
+  with_items: "{{ dkim_domains }}"
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Configure OpenDKIM tables
+  template:
+    src: "{{ item }}.j2"
+    dest: "/etc/opendkim/{{ item }}"
+    owner: opendkim
+    group: opendkim
+    mode: '0640'
+    backup: yes
+  notify:
+    - Restart opendkim
+  with_items:
+    - KeyTable
+    - SigningTable
+    - TrustedHosts
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Configure OpenDKIM daemon
+  template:
+    src: opendkim.conf.j2
+    dest: /etc/opendkim.conf
+    owner: opendkim
+    group: opendkim
+    mode: '0640'
+    backup: yes
+  notify:
+    - Restart opendkim
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Read generated DKIM DNS records
+  slurp:
+    src: "{{ dkim_key_dir }}/{{ dkim_selector }}._domainkey.{{ item }}.txt"
+  register: dkim_dns_records
+  with_items: "{{ dkim_domains }}"
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Show DKIM DNS records to publish
+  debug:
+    msg: |
+      Publish this TXT record in DNS (name: {{ dkim_selector }}._domainkey.{{ item.1 }}, type TXT):
+      {{ dkim_dns_records.results[item.0].content | b64decode }}
+  with_indexed_items: "{{ dkim_domains }}"
+  when: dkim_enabled or dkim_provision_keys
+
+- name: Ensure OpenDKIM is started and enabled
+  service:
+    name: opendkim
+    enabled: "{{ dkim_enabled | bool }}"
+    state: "{{ 'started' if dkim_enabled else 'stopped' }}"
+  when: dkim_enabled or dkim_provision_keys
+
 - name: Compile postfix maps
   shell: "/usr/sbin/postmap {{ item }}"
   changed_when: false
