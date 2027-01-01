@@ -2,6 +2,11 @@
 # (roles/postfix/templates/opendkim.conf.j2). Signing only; inbound
 # verification is out of scope for now.
 AutoRestart Yes
+# The packaged unit has no User=, so privilege drop must come from
+# here: without it the daemon runs as root (uid 0) and libopendkim
+# refuses keys owned by opendkim ("key data is not secure ... not
+# the executing uid (0)"), tempfailing all signing.
+UserID opendkim:opendkim
 UMask 002
 Syslog yes
 SyslogFacility mail
