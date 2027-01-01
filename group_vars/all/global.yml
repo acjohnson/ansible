@@ -35,5 +35,5 @@ denyhosts_allowed_hosts:
 # DKIM signing (postfix role): keys are provisioned and TXT records
 # printed by the playbook, but signing stays off until the records are
 # published in DNS and propagated. Then set true and re-run.
-dkim_enabled: false
+dkim_enabled: true
 dkim_selector: mail
